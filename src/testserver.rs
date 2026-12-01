@@ -56,6 +56,16 @@ fn unescape(s: &str) -> String {
 /// runs on the server thread. A failed assertion there shows up as a failed
 /// request in the test.
 pub fn serve(handler: impl Fn(&Request) -> (u16, String) + Send + 'static) -> String {
+    serve_with_headers(move |req| {
+        let (status, body) = handler(req);
+        (status, Vec::new(), body)
+    })
+}
+
+/// Like [`serve`], but allows the handler to attach extra response headers.
+pub fn serve_with_headers(
+    handler: impl Fn(&Request) -> (u16, Vec<(&'static str, String)>, String) + Send + 'static,
+) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let url = format!("http://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -64,11 +74,15 @@ pub fn serve(handler: impl Fn(&Request) -> (u16, String) + Send + 'static) -> St
             let Some(req) = read_request(&mut stream) else {
                 continue;
             };
-            let (status, body) = handler(&req);
-            let resp = format!(
-                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            let (status, headers, body) = handler(&req);
+            let mut resp = format!("HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n");
+            for (k, v) in headers {
+                resp.push_str(&format!("{k}: {v}\r\n"));
+            }
+            resp.push_str(&format!(
+                "Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
-            );
+            ));
             let _ = stream.write_all(resp.as_bytes());
         }
     });

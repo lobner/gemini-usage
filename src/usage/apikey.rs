@@ -174,7 +174,7 @@ fn api_key(deadline: Instant) -> Result<String, Error> {
         }
     }
     if key.is_empty() {
-        key = login_shell_var("GEMINI_API_KEY", deadline);
+        key = login_shell_api_key(deadline);
     }
     if key.is_empty() {
         KEY_STATE.lock().unwrap().missing_until = Some(Instant::now() + MISSING_KEY_RECHECK);
@@ -195,21 +195,19 @@ fn no_api_key() -> Error {
 /// prints by itself does not get mixed into the key.
 const SHELL_MARK: &str = "\x1fgemini-usage\x1f";
 
-/// Reads one variable from an interactive login shell, or returns "" when it
-/// is not set or the shell does not answer in time.
-fn login_shell_var(name: &str, deadline: Instant) -> String {
+/// Reads GEMINI_API_KEY (falling back to GOOGLE_API_KEY) from an interactive
+/// login shell, or returns "" when neither is set or the shell does not answer
+/// in time.
+fn login_shell_api_key(deadline: Instant) -> String {
     let mut shell = env::var("SHELL");
     if shell.is_empty() {
         shell = "/bin/zsh".into();
     }
     let deadline = deadline.min(Instant::now() + SHELL_TIMEOUT);
 
-    // The name goes in through the environment, not the script text.
-    let script = r#"eval "printf '%s%s%s' \"$GU_MARK\" \"\${$GU_NAME}\" \"$GU_MARK\"""#;
+    let script = r#"printf '%s%s%s' "$GU_MARK" "${GEMINI_API_KEY:-$GOOGLE_API_KEY}" "$GU_MARK""#;
     let mut cmd = Command::new(&shell);
-    cmd.args(["-lic", script])
-        .env("GU_MARK", SHELL_MARK)
-        .env("GU_NAME", name);
+    cmd.args(["-lic", script]).env("GU_MARK", SHELL_MARK);
     // Stdin is /dev/null and stderr is dropped. The exit status does not
     // matter: the marks decide.
     match run_by(cmd, deadline) {

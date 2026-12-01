@@ -14,7 +14,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::Deserialize;
@@ -26,6 +26,8 @@ use crate::json::nullable;
 /// extension/background.js. GEMINI_WEB_PORT overrides it.
 pub const DEFAULT_PORT: u16 = 47614;
 const PATH: &str = "/gemini-web-usage";
+const HEADER_LIMIT: usize = 16 * 1024;
+const MAX_HEADERS: usize = 64;
 const BODY_LIMIT: usize = 64 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -235,7 +237,13 @@ struct Request {
 }
 
 fn is_extension(origin: &str) -> bool {
-    origin.starts_with("chrome-extension://")
+    let Some(id) = origin.strip_prefix("chrome-extension://") else {
+        return false;
+    };
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
 /// Decides the status code, and reads the report out of a good request.
@@ -267,35 +275,63 @@ fn reason(status: u16) -> &'static str {
     }
 }
 
-/// Reads a small HTTP/1.1 request. Anything malformed or too big is None.
+/// Reads a single header line up to `remaining` bytes without unbounded
+/// allocation.
+fn read_line_bounded(r: &mut impl BufRead, remaining: &mut usize) -> Option<String> {
+    let mut buf = Vec::new();
+    let max = *remaining;
+    let n = r.take(max as u64 + 1).read_until(b'\n', &mut buf).ok()?;
+    if n == 0 || n > max {
+        return None;
+    }
+    *remaining -= n;
+    String::from_utf8(buf).ok()
+}
+
+/// Reads a small HTTP/1.1 request. Anything malformed, slow, or too big is None.
 fn read_request(stream: &mut TcpStream) -> Option<Request> {
-    let mut r = BufReader::new(stream);
-    let mut line = String::new();
-    r.read_line(&mut line).ok()?;
+    let deadline = Instant::now() + READ_TIMEOUT;
+    read_request_from(stream, Some(deadline))
+}
+
+fn read_request_from(reader: impl Read, deadline: Option<Instant>) -> Option<Request> {
+    let mut r = BufReader::new(reader);
+    let mut remaining = HEADER_LIMIT;
+    let line = read_line_bounded(&mut r, &mut remaining)?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?.to_string();
     let path = parts.next()?.to_string();
 
     let mut origin = None;
-    let mut length = 0usize;
+    let mut length: Option<usize> = None;
+    let mut count = 0usize;
     loop {
-        let mut h = String::new();
-        if r.read_line(&mut h).ok()? == 0 {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
             return None;
         }
-        let h = h.trim_end();
+        let h = read_line_bounded(&mut r, &mut remaining)?;
+        let h = h.trim_end_matches(['\r', '\n']);
         if h.is_empty() {
             break;
+        }
+        count += 1;
+        if count > MAX_HEADERS {
+            return None;
         }
         let (k, v) = h.split_once(':')?;
         let v = v.trim();
         if k.eq_ignore_ascii_case("content-length") {
-            length = v.parse().ok()?;
+            let parsed: usize = v.parse().ok()?;
+            if length.is_some_and(|prev| prev != parsed) {
+                return None;
+            }
+            length = Some(parsed);
         } else if k.eq_ignore_ascii_case("origin") {
             origin = Some(v.to_string());
         }
     }
-    if length > BODY_LIMIT {
+    let length = length.unwrap_or(0);
+    if length > BODY_LIMIT || deadline.is_some_and(|d| Instant::now() >= d) {
         return None;
     }
     let mut body = vec![0; length];
@@ -420,5 +456,40 @@ mod tests {
             "{resp}"
         );
         assert!(matches!(server.join().unwrap(), Some(Report::Usage(_))));
+    }
+
+    #[test]
+    fn rejects_malformed_extension_origins() {
+        assert!(is_extension("chrome-extension://abcdefghijklmnop"));
+        for bad in [
+            "chrome-extension://",
+            "chrome-extension://abc\rX-Evil: 1",
+            "chrome-extension://abc def",
+            "chrome-extension://abc/path",
+            "https://chrome-extension://abc",
+        ] {
+            assert!(!is_extension(bad), "expected {bad:?} to be rejected");
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_headers_and_conflicting_content_length() {
+        let huge = format!(
+            "POST {PATH} HTTP/1.1\r\nX-Big: {}\r\n\r\n",
+            "a".repeat(HEADER_LIMIT)
+        );
+        assert!(read_request_from(huge.as_bytes(), None).is_none());
+
+        let conflict = format!(
+            "POST {PATH} HTTP/1.1\r\nOrigin: chrome-extension://abc\r\nContent-Length: 2\r\nContent-Length: 4\r\n\r\n{{}}"
+        );
+        assert!(read_request_from(conflict.as_bytes(), None).is_none());
+
+        let valid = format!(
+            "POST {PATH} HTTP/1.1\r\nOrigin: chrome-extension://abc\r\nContent-Length: 2\r\n\r\n{{}}"
+        );
+        let req = read_request_from(valid.as_bytes(), None).expect("valid request");
+        assert_eq!(req.origin.as_deref(), Some("chrome-extension://abc"));
+        assert_eq!(req.body, b"{}");
     }
 }

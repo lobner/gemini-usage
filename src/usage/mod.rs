@@ -264,9 +264,7 @@ pub fn fetch(deadline: Instant) -> Result<Usage, Error> {
 /// agy may refresh its own OAuth token while it runs, as it does when you use
 /// it. This app still never reads the refresh token or writes the token.
 fn fetch_from_agy(deadline: Instant) -> Option<Usage> {
-    let bin = agy_candidates()
-        .into_iter()
-        .find(|b| std::fs::metadata(b).is_ok_and(|m| m.is_file()))?;
+    let bin = find_agy_bin()?;
     let mut cmd = Command::new(bin);
     // Each run otherwise leaves a new log file of about 20 KB in
     // ~/.gemini/antigravity-cli/log, which is one each poll.
@@ -602,41 +600,63 @@ fn retry_after(h: &str) -> Duration {
 // ---- the User-Agent ----
 
 /// Names Antigravity CLI and its installed version, as agy itself does.
-fn user_agent() -> String {
-    static VERSION: OnceLock<String> = OnceLock::new();
-    let v = VERSION.get_or_init(installed_agy_version);
-    format!("antigravity/{v} {}", crate::platform())
+fn user_agent() -> &'static str {
+    static UA: OnceLock<String> = OnceLock::new();
+    UA.get_or_init(|| {
+        format!(
+            "antigravity/{} {}",
+            installed_agy_version(),
+            crate::platform()
+        )
+    })
 }
 
 /// Asks agy for its version once.
 fn installed_agy_version() -> String {
-    for bin in agy_candidates() {
+    let try_bin = |bin: &str| -> Option<String> {
         let mut cmd = Command::new(bin);
         cmd.arg("--version");
-        if let Some(out) = output_by(cmd, Instant::now() + Duration::from_secs(5)) {
-            let v = parse_agy_version(&String::from_utf8_lossy(&out));
-            if !v.is_empty() {
-                return v;
-            }
-        }
+        let out = output_by(cmd, Instant::now() + Duration::from_secs(5))?;
+        let v = parse_agy_version(&String::from_utf8_lossy(&out));
+        (!v.is_empty()).then_some(v)
+    };
+    let agy_bin = env::var("AGY_BIN");
+    if !agy_bin.is_empty()
+        && let Some(v) = try_bin(&agy_bin)
+    {
+        return v;
+    }
+    let home = env::var("HOME");
+    if !home.is_empty()
+        && let Some(v) = try_bin(&format!("{home}/.local/bin/agy"))
+    {
+        return v;
+    }
+    if let Some(p) = look_path("agy")
+        && let Some(v) = try_bin(&p)
+    {
+        return v;
     }
     FALLBACK_AGY_VERSION.into()
 }
 
-/// The places to look for agy, in order. A GUI app gets a minimal PATH, so
-/// ~/.local/bin (where agy's installer puts it) is tried explicitly. AGY_BIN
-/// overrides both.
-fn agy_candidates() -> Vec<String> {
-    let mut candidates = vec![env::var("AGY_BIN")];
+/// Finds `agy` in order: AGY_BIN, ~/.local/bin/agy (where agy's installer puts
+/// it, since a GUI app gets a minimal PATH), and finally PATH. Only scans PATH
+/// when the earlier locations do not exist.
+fn find_agy_bin() -> Option<String> {
+    let is_file = |p: &str| !p.is_empty() && std::fs::metadata(p).is_ok_and(|m| m.is_file());
+    let agy_bin = env::var("AGY_BIN");
+    if is_file(&agy_bin) {
+        return Some(agy_bin);
+    }
     let home = env::var("HOME");
     if !home.is_empty() {
-        candidates.push(format!("{home}/.local/bin/agy"));
+        let local = format!("{home}/.local/bin/agy");
+        if is_file(&local) {
+            return Some(local);
+        }
     }
-    if let Some(p) = look_path("agy") {
-        candidates.push(p);
-    }
-    candidates.retain(|b| !b.is_empty());
-    candidates
+    look_path("agy")
 }
 
 /// Lets agy refresh its own OAuth token, by running `agy models`. That
@@ -644,10 +664,7 @@ fn agy_candidates() -> Vec<String> {
 /// nothing and uses no quota. This app still never touches the token itself:
 /// agy owns it and writes it - see the module comment.
 pub fn refresh_agy_token(deadline: Instant) -> Result<(), String> {
-    let Some(bin) = agy_candidates()
-        .into_iter()
-        .find(|b| std::fs::metadata(b).is_ok_and(|m| m.is_file()))
-    else {
+    let Some(bin) = find_agy_bin() else {
         return Err("agy not found in ~/.local/bin or PATH; set AGY_BIN".into());
     };
     let mut cmd = Command::new(&bin);
@@ -842,11 +859,17 @@ fn output_by(cmd: Command, deadline: Instant) -> Option<Vec<u8>> {
     }
 }
 
+/// Cap retained subprocess stdout at 2 MiB; excess bytes are still drained so
+/// a chatty child cannot block on a full pipe.
+const MAX_CMD_OUTPUT: usize = 2 << 20;
+
 /// Runs `cmd`, stops it at `deadline`, and returns whether it exited with
-/// success together with all of its stdout, as Go's `Output()` does. Stdout is
-/// read on a second thread while the process runs: a process with more output
-/// than the pipe holds otherwise blocks on its write, and never exits. Stdin
-/// and stderr go to /dev/null.
+/// success together with its stdout (capped at [`MAX_CMD_OUTPUT`]). Stdout is
+/// read on a second thread while the process runs so a child with more output
+/// than the pipe holds never blocks on write. If a backgrounded grandchild
+/// inherits stdout and keeps the pipe open after the child exits, `run_by`
+/// returns the captured output after a short grace period instead of hanging
+/// forever. Stdin and stderr go to /dev/null.
 fn run_by(mut cmd: Command, deadline: Instant) -> Option<(bool, Vec<u8>)> {
     let mut child = cmd
         .stdin(Stdio::null())
@@ -855,10 +878,24 @@ fn run_by(mut cmd: Command, deadline: Instant) -> Option<(bool, Vec<u8>)> {
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = stdout.read_to_end(&mut out);
-        out
+    let buf = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let buf_reader = std::sync::Arc::clone(&buf);
+    let (done_tx, done_rx) = crossbeam_channel::bounded::<()>(1);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stdout.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let mut out = buf_reader.lock().unwrap();
+                    let room = MAX_CMD_OUTPUT.saturating_sub(out.len());
+                    if room > 0 {
+                        out.extend_from_slice(&chunk[..n.min(room)]);
+                    }
+                }
+            }
+        }
+        let _ = done_tx.send(());
     });
 
     let success = match child.wait_timeout(deadline.saturating_duration_since(Instant::now())) {
@@ -869,8 +906,15 @@ fn run_by(mut cmd: Command, deadline: Instant) -> Option<(bool, Vec<u8>)> {
             false
         }
     };
-    // The pipe closes when the process ends, so this returns.
-    let out = reader.join().ok()?;
+    // Normally the pipe closes immediately when the child exits; a short cap
+    // prevents deadlocking if a backgrounded grandchild inherited stdout.
+    let grace = if success {
+        Duration::from_millis(500)
+    } else {
+        Duration::from_millis(100)
+    };
+    let _ = done_rx.recv_timeout(grace);
+    let out = std::mem::take(&mut *buf.lock().unwrap());
     Some((success, out))
 }
 
@@ -1438,6 +1482,17 @@ mod tests {
         let start = Instant::now();
         assert!(output_by(cmd, start + Duration::from_millis(300)).is_none());
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn run_by_does_not_hang_on_grandchild_holding_stdout() {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "printf 'hello'; (/bin/sleep 5 &)"]);
+        let start = Instant::now();
+        let (ok, out) = run_by(cmd, start + Duration::from_secs(3)).expect("run_by");
+        assert!(ok);
+        assert_eq!(out, b"hello");
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     /// Diagnostic: queries the live quota summary with agy's stored OAuth token

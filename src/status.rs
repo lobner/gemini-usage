@@ -93,23 +93,77 @@ impl Summary {
 }
 
 /// Gets and parses the incident feed from `url` (use [`DEFAULT_URL`]).
+#[cfg(test)]
 pub fn fetch(url: &str, deadline: Instant) -> Result<Summary, String> {
-    let mut resp = http::agent()
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Accept", "application/json")
-        .config()
-        .timeout_global(Some(http::timeout(CLIENT_TIMEOUT, deadline)))
-        .build()
-        .call()
-        .map_err(|e| format!("status request: {e}"))?;
+    Cache::default().fetch(url, deadline)
+}
 
-    if resp.status().as_u16() != 200 {
-        return Err(format!("status dashboard HTTP {}", resp.status().as_u16()));
+/// Remembers the server's `ETag` and `Last-Modified` validators for the status
+/// feed so unchanged polls answer `304 Not Modified` with zero body download
+/// or JSON parsing.
+#[derive(Default, Clone)]
+pub struct Cache {
+    url: String,
+    etag: Option<String>,
+    last_modified: Option<String>,
+    summary: Option<Summary>,
+}
+
+impl Cache {
+    /// Fetches `url` conditionally when a cached summary for the same URL is
+    /// available, updating the cache on `200 OK` and returning the cached
+    /// summary on `304 Not Modified`.
+    pub fn fetch(&mut self, url: &str, deadline: Instant) -> Result<Summary, String> {
+        let same_url = self.summary.is_some() && self.url == url;
+        let mut req = http::agent()
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept", "application/json");
+        if same_url {
+            if let Some(etag) = &self.etag {
+                req = req.header("If-None-Match", etag);
+            }
+            if let Some(lm) = &self.last_modified {
+                req = req.header("If-Modified-Since", lm);
+            }
+        }
+        let mut resp = req
+            .config()
+            .timeout_global(Some(http::timeout(CLIENT_TIMEOUT, deadline)))
+            .build()
+            .call()
+            .map_err(|e| format!("status request: {e}"))?;
+
+        let code = resp.status().as_u16();
+        if code == 304
+            && same_url
+            && let Some(cached) = &self.summary
+        {
+            return Ok(cached.clone());
+        }
+        if code != 200 {
+            return Err(format!("status dashboard HTTP {code}"));
+        }
+        let etag = header_value(&resp, "ETag");
+        let last_modified = header_value(&resp, "Last-Modified");
+        let body = http::read_limited(resp.body_mut(), BODY_LIMIT)
+            .map_err(|e| format!("reading status dashboard: {e}"))?;
+        let summary = parse(&body)?;
+        self.url = url.to_string();
+        self.etag = etag;
+        self.last_modified = last_modified;
+        self.summary = Some(summary.clone());
+        Ok(summary)
     }
-    let body = http::read_limited(resp.body_mut(), BODY_LIMIT)
-        .map_err(|e| format!("reading status dashboard: {e}"))?;
-    parse(&body)
+}
+
+fn header_value(resp: &ureq::http::Response<ureq::Body>, name: &str) -> Option<String> {
+    resp.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
 }
 
 // Every field is optional and may be null, as with Go's encoding/json.
@@ -186,16 +240,17 @@ fn parse(body: &[u8]) -> Result<Summary, String> {
         }
         s.incidents.push(i);
 
+        let inc_rank = impact_rank(&inc.status_impact);
         for n in names {
-            let prev = affected.get(&n).cloned();
-            if prev.is_none() {
-                order.push(n.clone());
-            }
-            if prev
-                .as_deref()
-                .is_none_or(|p| impact_rank(&inc.status_impact) > impact_rank(p))
-            {
-                affected.insert(n, inc.status_impact.clone());
+            match affected.get_mut(&n) {
+                None => {
+                    order.push(n.clone());
+                    affected.insert(n, inc.status_impact.clone());
+                }
+                Some(prev) if inc_rank > impact_rank(prev) => {
+                    *prev = inc.status_impact.clone();
+                }
+                Some(_) => {}
             }
         }
     }
@@ -204,7 +259,7 @@ fn parse(body: &[u8]) -> Result<Summary, String> {
         s.description = describe(&order, &s.indicator);
     }
     for n in order {
-        let status = affected.get(&n).cloned().unwrap_or_default();
+        let status = affected.remove(&n).unwrap_or_default();
         s.affected.push(Component { name: n, status });
     }
     Ok(s)
@@ -237,7 +292,9 @@ fn gemini_products(inc: &IncidentJson) -> Vec<String> {
 }
 
 fn is_gemini(name: &str) -> bool {
-    name.to_lowercase().contains("gemini")
+    name.as_bytes()
+        .windows(6)
+        .any(|w| w.eq_ignore_ascii_case(b"gemini"))
 }
 
 fn to_incident(inc: &IncidentJson) -> Incident {
@@ -635,5 +692,37 @@ mod tests {
             println!("affected: {} ({})", c.name, human(&c.status));
         }
         assert!(!s.description.is_empty(), "expected a status description");
+    }
+
+    #[test]
+    fn cache_reuses_summary_on_304() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = Arc::clone(&calls);
+        let srv = crate::testserver::serve_with_headers(move |req| {
+            let n = calls_srv.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                assert!(req.header("If-None-Match").is_none());
+                (
+                    200,
+                    vec![("ETag", "\"v1\"".into())],
+                    FEED_SAMPLE.to_string(),
+                )
+            } else {
+                assert_eq!(req.header("If-None-Match").as_deref(), Some("\"v1\""));
+                (304, Vec::new(), String::new())
+            }
+        });
+
+        let mut cache = Cache::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let first = cache.fetch(&srv, deadline).expect("first fetch");
+        let second = cache.fetch(&srv, deadline).expect("304 fetch");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(first.indicator, "critical");
+        assert_eq!(second.indicator, first.indicator);
+        assert_eq!(second.incidents.len(), first.incidents.len());
     }
 }

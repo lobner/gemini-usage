@@ -38,6 +38,17 @@ struct State {
     status_item: Retained<NSStatusItem>,
     menu: Retained<NSMenu>,
     target: Retained<Target>,
+    /// O(1) lookup of menu items by tag, avoiding repeated linear scans of
+    /// `NSMenu::itemWithTag`.
+    items: HashMap<isize, Retained<NSMenuItem>>,
+    /// Decoded static PNG icons cached by `(ptr, len)` so blinking reuses the
+    /// same `NSImage` instead of re-decoding PNG bytes every tick.
+    icons: HashMap<(usize, usize), Retained<NSImage>>,
+    /// Last applied button title and tooltip so unchanged polls skip redundant
+    /// status-bar relayouts.
+    title: String,
+    tooltip: String,
+    icon_key: Option<(usize, usize)>,
 }
 
 thread_local! {
@@ -134,13 +145,24 @@ fn create_status_item(mtm: MainThreadMarker, target: Retained<Target>) {
             status_item,
             menu,
             target,
+            items: HashMap::new(),
+            icons: HashMap::new(),
+            title: String::new(),
+            tooltip: String::new(),
+            icon_key: None,
         })
     });
 }
 
 /// Runs `f` with the state on the main thread, and waits for it.
-fn with_state<R: Send>(f: impl FnOnce(MainThreadMarker, &State) -> R + Send) -> Option<R> {
-    run_on_main(|mtm| STATE.with(|s| s.borrow().as_ref().map(|st| f(mtm, st))))
+fn with_state<R: Send>(f: impl FnOnce(MainThreadMarker, &mut State) -> R + Send) -> Option<R> {
+    run_on_main(|mtm| STATE.with(|s| s.borrow_mut().as_mut().map(|st| f(mtm, st))))
+}
+
+/// Runs a group of tray updates in a single main-thread hop, so multi-row menu
+/// refreshes apply atomically without repeated thread round-trips.
+pub fn batch<R: Send>(f: impl FnOnce() -> R + Send) -> R {
+    run_on_main(|_| f())
 }
 
 /// Calls `f` each time the menu opens. Only the first call has an effect.
@@ -152,8 +174,12 @@ pub fn on_menu_will_open(f: impl Fn() + Send + Sync + 'static) {
 pub fn set_title(title: &str) {
     let title = title.to_string();
     with_state(move |mtm, st| {
+        if st.title == title {
+            return;
+        }
+        st.title = title;
         if let Some(button) = st.status_item.button(mtm) {
-            button.setTitle(&NSString::from_str(&title));
+            button.setTitle(&NSString::from_str(&st.title));
         }
         update_title_button_style(mtm, st);
     });
@@ -163,8 +189,12 @@ pub fn set_title(title: &str) {
 pub fn set_tooltip(tooltip: &str) {
     let tooltip = tooltip.to_string();
     with_state(move |mtm, st| {
+        if st.tooltip == tooltip {
+            return;
+        }
+        st.tooltip = tooltip;
         if let Some(button) = st.status_item.button(mtm) {
-            button.setToolTip(Some(&NSString::from_str(&tooltip)));
+            button.setToolTip(Some(&NSString::from_str(&st.tooltip)));
         }
     });
 }
@@ -173,13 +203,23 @@ pub fn set_tooltip(tooltip: &str) {
 /// is scaled to 16×16 pt and is not a template, so it keeps its colour.
 pub fn set_icon(png: Option<&'static [u8]>) {
     with_state(move |mtm, st| {
+        let key = png.map(|b| (b.as_ptr() as usize, b.len()));
+        if st.icon_key == key {
+            return;
+        }
         let image = png.and_then(|bytes| {
+            let k = (bytes.as_ptr() as usize, bytes.len());
+            if let Some(cached) = st.icons.get(&k) {
+                return Some(cached.clone());
+            }
             let data = NSData::with_bytes(bytes);
             let image = NSImage::initWithData(NSImage::alloc(), &data)?;
             image.setSize(NSSize::new(16.0, 16.0));
             image.setTemplate(false);
+            st.icons.insert(k, image.clone());
             Some(image)
         });
+        st.icon_key = key;
         if let Some(button) = st.status_item.button(mtm) {
             button.setImage(image.as_deref());
         }
@@ -245,6 +285,7 @@ fn add(title: &str, tooltip: &str, checked: bool) -> MenuItem {
         item.setEnabled(true);
         item.setState(state_value(checked));
         st.menu.addItem(&item);
+        st.items.insert(id, item);
     });
     MenuItem { id, clicked: rx }
 }
@@ -273,52 +314,88 @@ impl MenuItem {
     fn update(&self, f: impl FnOnce(&NSMenuItem) + Send) {
         let id = self.id;
         with_state(move |_, st| {
-            if let Some(item) = st.menu.itemWithTag(id) {
-                f(&item);
+            if let Some(item) = st.items.get(&id) {
+                f(item);
             }
         });
     }
 
     pub fn set_title(&self, title: &str) {
         let title = title.to_string();
-        self.update(move |i| i.setTitle(&NSString::from_str(&title)));
+        self.update(move |i| {
+            let next = NSString::from_str(&title);
+            if i.title() != next {
+                i.setTitle(&next);
+            }
+        });
     }
 
     pub fn set_tooltip(&self, tooltip: &str) {
         let tooltip = tooltip.to_string();
-        self.update(move |i| i.setToolTip(Some(&NSString::from_str(&tooltip))));
+        self.update(move |i| {
+            let next = NSString::from_str(&tooltip);
+            if i.toolTip().as_deref() != Some(&*next) {
+                i.setToolTip(Some(&next));
+            }
+        });
     }
 
     pub fn show(&self) {
-        self.update(|i| i.setHidden(false));
+        self.update(|i| {
+            if i.isHidden() {
+                i.setHidden(false);
+            }
+        });
     }
 
     pub fn hide(&self) {
-        self.update(|i| i.setHidden(true));
+        self.update(|i| {
+            if !i.isHidden() {
+                i.setHidden(true);
+            }
+        });
     }
 
     pub fn enable(&self) {
-        self.update(|i| i.setEnabled(true));
+        self.update(|i| {
+            if !i.isEnabled() {
+                i.setEnabled(true);
+            }
+        });
     }
 
     pub fn disable(&self) {
-        self.update(|i| i.setEnabled(false));
+        self.update(|i| {
+            if i.isEnabled() {
+                i.setEnabled(false);
+            }
+        });
     }
 
     pub fn check(&self) {
-        self.update(|i| i.setState(state_value(true)));
+        self.update(|i| {
+            let on = state_value(true);
+            if i.state() != on {
+                i.setState(on);
+            }
+        });
     }
 
     pub fn uncheck(&self) {
-        self.update(|i| i.setState(state_value(false)));
+        self.update(|i| {
+            let off = state_value(false);
+            if i.state() != off {
+                i.setState(off);
+            }
+        });
     }
 
     /// Reports whether the row shows a checkmark.
     pub fn checked(&self) -> bool {
         let id = self.id;
         with_state(move |_, st| {
-            st.menu
-                .itemWithTag(id)
+            st.items
+                .get(&id)
                 .is_some_and(|i| i.state() == state_value(true))
         })
         .unwrap_or(false)

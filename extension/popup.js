@@ -36,7 +36,9 @@ async function render() {
   for (const p of last.pools ?? []) {
     const name = NAMES[p.poolType];
     if (name && typeof p.percentageUsed === "number") {
-      row(name, `${Math.round(p.percentageUsed * 100)}% used, resets ${time(p.windowRefreshesAt)}`);
+      const pct = `${Math.round(p.percentageUsed * 100)}% used`;
+      const reset = p.windowRefreshesAt ? `, resets ${time(p.windowRefreshesAt)}` : "";
+      row(name, pct + reset);
     }
   }
   row("Read at", time(last.fetchedAt));
@@ -47,11 +49,20 @@ async function render() {
   );
 }
 
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area === "local" && changes.last) {
+    render();
+  }
+});
+
 button.addEventListener("click", async () => {
   button.disabled = true;
-  await chrome.runtime.sendMessage("poll");
-  await render();
-  button.disabled = false;
+  try {
+    await chrome.runtime.sendMessage("poll");
+    await render();
+  } finally {
+    button.disabled = false;
+  }
 });
 
 render();

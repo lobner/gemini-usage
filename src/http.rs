@@ -29,9 +29,11 @@ pub fn agent() -> &'static Agent {
 
 /// The time a request may take: its own client timeout, cut short by the
 /// deadline of the whole check. This is what Go gets from passing a context with
-/// a deadline to a client that has its own timeout.
+/// a deadline to a client that has its own timeout. Clamped to at least 1 ms so
+/// an expired deadline never turns into a zero socket timeout.
 pub fn timeout(own: Duration, deadline: Instant) -> Duration {
     own.min(deadline.saturating_duration_since(Instant::now()))
+        .max(Duration::from_millis(1))
 }
 
 /// Reads at most `limit` bytes of the body, like Go's `io.LimitReader`: the

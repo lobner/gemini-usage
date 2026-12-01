@@ -8,18 +8,21 @@
 import {
   ASSET_BASE,
   ORIGIN,
-  findLoadingBundle,
   findQueryId,
+  findUsageBundles,
   parseUsageResponse,
   queryUrl,
 } from "./gemini.js";
 
-// Keep in step with WEB_PORT in the app's src/web.rs.
+// Keep in step with DEFAULT_PORT in the app's src/web.rs.
 const APP_URL = "http://127.0.0.1:47614/gemini-web-usage";
 const ALARM = "poll";
 const POLL_MINUTES = 1;
 // Look for a new query id at least this often, even when the old one works.
 const DISCOVER_MS = 6 * 60 * 60 * 1000;
+const FETCH_TIMEOUT_MS = 15 * 1000;
+const DELIVER_TIMEOUT_MS = 5 * 1000;
+const ORIGIN_HOST = new URL(ORIGIN).host;
 
 chrome.runtime.onInstalled.addListener(start);
 chrome.runtime.onStartup.addListener(start);
@@ -30,14 +33,20 @@ chrome.alarms.onAlarm.addListener((a) => {
 });
 chrome.runtime.onMessage.addListener((msg, _sender, reply) => {
   if (msg === "poll") {
-    poll().then(() => reply(true));
+    (async () => {
+      try {
+        await poll();
+      } finally {
+        reply(true);
+      }
+    })();
     return true; // reply later
   }
   return false;
 });
 
 function start() {
-  chrome.alarms.create(ALARM, { periodInMinutes: POLL_MINUTES, delayInMinutes: 0 });
+  chrome.alarms.create(ALARM, { periodInMinutes: POLL_MINUTES, delayInMinutes: POLL_MINUTES });
   poll();
 }
 
@@ -82,17 +91,30 @@ async function readUsage() {
   }
 }
 
+function signedOutError(status) {
+  const e = new Error(`not signed in to gemini.google.com (HTTP ${status})`);
+  e.signedOut = true;
+  return e;
+}
+
+function isSignedOut(resp) {
+  return (
+    resp.status === 401 ||
+    resp.status === 403 ||
+    (resp.url && new URL(resp.url).host !== ORIGIN_HOST)
+  );
+}
+
 async function runQuery(id) {
   const resp = await fetch(queryUrl(id), {
     credentials: "include",
     headers: { Accept: "application/json" },
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
   // Signed out, Google answers 401/403 or sends the request to its sign-in
   // page.
-  if (resp.status === 401 || resp.status === 403 || new URL(resp.url).host !== new URL(ORIGIN).host) {
-    const e = new Error(`not signed in to gemini.google.com (HTTP ${resp.status})`);
-    e.signedOut = true;
-    throw e;
+  if (isSignedOut(resp)) {
+    throw signedOutError(resp.status);
   }
   if (!resp.ok) {
     throw new Error(`usage query HTTP ${resp.status}`);
@@ -106,27 +128,46 @@ async function queryId(force) {
   if (!force && query?.id && Date.now() - query.foundAt < DISCOVER_MS) {
     return query;
   }
-  const html = await text(`${ORIGIN}/app`);
-  const bundle = findLoadingBundle(html);
-  if (!bundle) {
+  const html = await fetchOriginText(`${ORIGIN}/app`);
+  const bundles = findUsageBundles(html);
+  if (bundles.length === 0) {
     throw new Error("cannot find the usage page bundle on gemini.google.com");
   }
-  if (!force && query?.bundle === bundle && query.id) {
+  if (!force && query?.bundle && bundles.includes(query.bundle) && query.id) {
     const same = { ...query, foundAt: Date.now() };
     await chrome.storage.local.set({ query: same });
     return same;
   }
-  const id = findQueryId(await text(ASSET_BASE + bundle));
-  if (!id) {
-    throw new Error(`cannot find UsagePageQuery in ${bundle}`);
+  for (const bundle of bundles) {
+    const id = findQueryId(await fetchAssetText(ASSET_BASE + bundle));
+    if (id) {
+      const found = { id, bundle, foundAt: Date.now() };
+      await chrome.storage.local.set({ query: found });
+      return found;
+    }
   }
-  const found = { id, bundle, foundAt: Date.now() };
-  await chrome.storage.local.set({ query: found });
-  return found;
+  throw new Error(`cannot find UsagePageQuery in ${bundles.join(", ")}`);
 }
 
-async function text(url) {
-  const resp = await fetch(url, { credentials: "include" });
+async function fetchOriginText(url) {
+  const resp = await fetch(url, {
+    credentials: "include",
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (isSignedOut(resp)) {
+    throw signedOutError(resp.status);
+  }
+  if (!resp.ok) {
+    throw new Error(`${url} HTTP ${resp.status}`);
+  }
+  return resp.text();
+}
+
+async function fetchAssetText(url) {
+  const resp = await fetch(url, {
+    credentials: "omit",
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
   if (!resp.ok) {
     throw new Error(`${url} HTTP ${resp.status}`);
   }
@@ -140,6 +181,7 @@ async function deliver(report) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(report),
+      signal: AbortSignal.timeout(DELIVER_TIMEOUT_MS),
     });
     return resp.ok;
   } catch {
