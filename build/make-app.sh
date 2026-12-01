@@ -35,9 +35,6 @@ case "${1:-}" in
 	;;
 esac
 
-rm -rf "$APP"
-mkdir -p "$MACOS"
-
 # Stamp the build so the About row can identify itself. git describe gives the
 # tag for a release build, "<tag>-<n>-g<sha>" for anything after it, and appends
 # -dirty for uncommitted changes, so a build always says what it really is.
@@ -54,6 +51,11 @@ echo "Building binary… ($VERSION)"
 CARGO=$(command -v cargo || echo "$HOME/.cargo/bin/cargo")
 GEMINIUSAGE_VERSION=$VERSION GEMINIUSAGE_COMMIT=$COMMIT GEMINIUSAGE_BUILD_DATE=$BUILT \
 	"$CARGO" build --release --locked --target-dir target
+
+# Replace the bundle only after the build succeeds so a compile error does not
+# destroy a previously built .app.
+rm -rf "$APP"
+mkdir -p "$MACOS"
 cp "target/release/$EXE" "$MACOS/$EXE"
 
 cp build/Info.plist "$CONTENTS/Info.plist"

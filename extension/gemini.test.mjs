@@ -22,6 +22,14 @@ test("finds the persisted query id", () => {
   const js =
     "var y={kind:`PreloadableConcreteRequest`,params:{id:`2/XQ1vHn3HQ1hytWNw5je1Yd8LjWBMmGmoyAexmi1hYYk=`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,text:null}}";
   assert.equal(findQueryId(js), "2/XQ1vHn3HQ1hytWNw5je1Yd8LjWBMmGmoyAexmi1hYYk=");
+  assert.equal(
+    findQueryId('params:{id:"2/double-quoted=",metadata:{},name:"UsagePageQuery"}'),
+    "2/double-quoted=",
+  );
+  assert.equal(
+    findQueryId("params:{id:'2/single-quoted=',metadata:{},name:'UsagePageQuery'}"),
+    "2/single-quoted=",
+  );
   assert.equal(findQueryId("id:`x`,metadata:{},name:`OtherQuery`"), "");
 });
 

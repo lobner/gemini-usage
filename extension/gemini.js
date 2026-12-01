@@ -46,8 +46,8 @@ export function findLoadingBundle(html) {
 
 /** Returns the persisted id of UsagePageQuery in a bundle, or "". */
 export function findQueryId(js) {
-  const m = /id:`([^`]+)`,metadata:\{\},name:`UsagePageQuery`/.exec(js);
-  return m ? m[1] : "";
+  const m = /id:(["'`])([^"'`]+)\1,metadata:\{\},name:(["'`])UsagePageQuery\3/.exec(js);
+  return m ? m[2] : "";
 }
 
 /** Builds the GET URL of the query, as the web app does for a query. */
