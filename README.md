@@ -73,7 +73,8 @@ The usage page runs a persisted GraphQL query, `UsagePageQuery`, at
 It is a plain GET with the browser's cookies, so the extension sends it the same
 way. The query's id changes with each deploy of the web app, so the extension
 finds the current id in two steps: the import map in the page HTML names the
-`UsagePageLoading-<hash>.js` bundle, and that bundle holds the id. It keeps the
+usage-page bundle (`UsagePageSurface-<hash>.js`, formerly `UsagePageLoading-<hash>.js`),
+and that bundle holds the id. It keeps the
 id until the query fails, and looks again at least every 6 hours.
 
 The answer has one pool per window: `GXU_FIVE_HOURLY`, `GXU_WEEKLY` and

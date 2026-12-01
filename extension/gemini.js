@@ -6,8 +6,8 @@
 // UsagePageQuery. Its id changes with every deploy of the web app, so the
 // bridge finds the current one:
 //
-// 1. The page HTML has an import map. It names the current
-//    UsagePageLoading-<hash>.js bundle.
+// 1. The page HTML has an import map. It names the current usage page bundle
+//    (UsagePageSurface-<hash>.js; earlier deploys named it UsagePageLoading-<hash>.js).
 // 2. That bundle holds the query's params: {id:`2/...`, name:`UsagePageQuery`}.
 //
 // The query answers with viewer.rpcs.getUsageInfo.pools: one pool per window,
@@ -38,15 +38,33 @@ export const QUERY_VARIABLES = {
   },
 };
 
-/** Returns the file name of the UsagePageLoading bundle in the page HTML, or "". */
+/**
+ * Returns candidate usage-page bundle file names from the page HTML's import
+ * map, preferring UsagePageSurface / UsagePageLoading first and leaving
+ * error-only bundles last so deploys that rename the bundle keep working.
+ */
+export function findUsageBundles(html) {
+  const seen = new Set();
+  for (const m of html.matchAll(/@messages\/assets\/(UsagePage[A-Za-z0-9_]*-[\w-]+\.js)/g)) {
+    seen.add(m[1]);
+  }
+  const rank = (name) => {
+    if (name.startsWith("UsagePageSurface-")) return 0;
+    if (name.startsWith("UsagePageLoading-")) return 1;
+    if (name.startsWith("UsagePageError-")) return 3;
+    return 2;
+  };
+  return [...seen].sort((a, b) => rank(a) - rank(b));
+}
+
+/** Returns the preferred usage-page bundle file name in the page HTML, or "". */
 export function findLoadingBundle(html) {
-  const m = /@messages\/assets\/(UsagePageLoading-[\w-]+\.js)/.exec(html);
-  return m ? m[1] : "";
+  return findUsageBundles(html)[0] ?? "";
 }
 
 /** Returns the persisted id of UsagePageQuery in a bundle, or "". */
 export function findQueryId(js) {
-  const m = /id:(["'`])([^"'`]+)\1,metadata:\{\},name:(["'`])UsagePageQuery\3/.exec(js);
+  const m = /id:(["'`])([^"'`]+)\1,metadata:\{[^}]*\},name:(["'`])UsagePageQuery\3/.exec(js);
   return m ? m[2] : "";
 }
 

@@ -5,16 +5,34 @@ import { test } from "node:test";
 import {
   findLoadingBundle,
   findQueryId,
+  findUsageBundles,
   parseUsageResponse,
   queryUrl,
 } from "./gemini.js";
 
-test("finds the loading bundle in the import map", () => {
-  // Trimmed from the live page on 2026-11-07.
-  const html =
+test("finds the usage bundle in the import map", () => {
+  // Trimmed from the live page on 2026-11-07 (UsagePageLoading).
+  const oldHtml =
     '"@messages/assets/UsagePageError-CxxDQv1x.js":"https://www.gstatic.com/bg3/boq-bard-web/islands/assets/en/UsagePageError-messages-CkuiEkmg.js","@messages/assets/UsagePageLoading-M1vUY-Sc.js":"https://www.gstatic.com/bg3/boq-bard-web/islands/assets/en/UsagePageLoading-messages-x.js"';
-  assert.equal(findLoadingBundle(html), "UsagePageLoading-M1vUY-Sc.js");
+  assert.equal(findLoadingBundle(oldHtml), "UsagePageLoading-M1vUY-Sc.js");
+  assert.deepEqual(findUsageBundles(oldHtml), [
+    "UsagePageLoading-M1vUY-Sc.js",
+    "UsagePageError-CxxDQv1x.js",
+  ]);
+
+  // Trimmed from the live page on 2026-12-01 (renamed to UsagePageSurface).
+  const newHtml =
+    '"@messages/assets/UsagePageSurface-yKxo93ZD.js":"https://www.gstatic.com/bg3/boq-bard-web/islands/assets/en/UsagePageSurface-messages-BKAwFzEI.js"';
+  assert.equal(findLoadingBundle(newHtml), "UsagePageSurface-yKxo93ZD.js");
+  assert.deepEqual(findUsageBundles(newHtml), ["UsagePageSurface-yKxo93ZD.js"]);
+
+  // Future rename: still discovered ahead of UsagePageError.
+  const futureHtml =
+    '"@messages/assets/UsagePageError-aaa.js":"x","@messages/assets/UsagePageRoot-bbb.js":"y"';
+  assert.deepEqual(findUsageBundles(futureHtml), ["UsagePageRoot-bbb.js", "UsagePageError-aaa.js"]);
+
   assert.equal(findLoadingBundle("<html></html>"), "");
+  assert.deepEqual(findUsageBundles("<html></html>"), []);
 });
 
 test("finds the persisted query id", () => {

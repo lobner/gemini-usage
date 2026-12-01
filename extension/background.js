@@ -8,8 +8,8 @@
 import {
   ASSET_BASE,
   ORIGIN,
-  findLoadingBundle,
   findQueryId,
+  findUsageBundles,
   parseUsageResponse,
   queryUrl,
 } from "./gemini.js";
@@ -129,22 +129,24 @@ async function queryId(force) {
     return query;
   }
   const html = await fetchOriginText(`${ORIGIN}/app`);
-  const bundle = findLoadingBundle(html);
-  if (!bundle) {
+  const bundles = findUsageBundles(html);
+  if (bundles.length === 0) {
     throw new Error("cannot find the usage page bundle on gemini.google.com");
   }
-  if (!force && query?.bundle === bundle && query.id) {
+  if (!force && query?.bundle && bundles.includes(query.bundle) && query.id) {
     const same = { ...query, foundAt: Date.now() };
     await chrome.storage.local.set({ query: same });
     return same;
   }
-  const id = findQueryId(await fetchAssetText(ASSET_BASE + bundle));
-  if (!id) {
-    throw new Error(`cannot find UsagePageQuery in ${bundle}`);
+  for (const bundle of bundles) {
+    const id = findQueryId(await fetchAssetText(ASSET_BASE + bundle));
+    if (id) {
+      const found = { id, bundle, foundAt: Date.now() };
+      await chrome.storage.local.set({ query: found });
+      return found;
+    }
   }
-  const found = { id, bundle, foundAt: Date.now() };
-  await chrome.storage.local.set({ query: found });
-  return found;
+  throw new Error(`cannot find UsagePageQuery in ${bundles.join(", ")}`);
 }
 
 async function fetchOriginText(url) {
