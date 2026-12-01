@@ -103,7 +103,7 @@ fn sum_time_series(body: &[u8]) -> Result<i64, Error> {
                 "parsing timeSeries value {v:?}: strconv.ParseInt: parsing {v:?}: invalid syntax"
             ))
         })?;
-        total += n;
+        total = total.saturating_add(n);
     }
     Ok(total)
 }
@@ -112,23 +112,23 @@ fn sum_time_series(body: &[u8]) -> Result<i64, Error> {
 /// the Gemini API. The offset comes from the macOS time zone database, as Go's
 /// time.LoadLocation reads the system one. Without it, PST (-8) is used.
 pub(super) fn quota_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
-    let offset = |t: DateTime<Utc>| -> i64 { pacific_offset_secs(t).unwrap_or(-8 * 3600) };
+    let tz = NSTimeZone::timeZoneWithName(&NSString::from_str("America/Los_Angeles"));
+    let offset = |t: DateTime<Utc>| -> i64 {
+        tz.as_ref().map_or(-8 * 3600, |tz| {
+            let date = NSDate::dateWithTimeIntervalSince1970(t.timestamp() as f64);
+            tz.secondsFromGMTForDate(&date) as i64
+        })
+    };
 
-    let local = now + TimeDelta::seconds(offset(now));
+    let now_offset = offset(now);
+    let local = now + TimeDelta::seconds(now_offset);
     let midnight = NaiveDate::from(local.naive_utc())
         .and_hms_opt(0, 0, 0)
         .unwrap();
     let naive = Utc.from_utc_datetime(&midnight);
     // The offset at midnight can differ from the offset now (on a day with a
     // daylight saving change), so ask again at the first guess.
-    naive - TimeDelta::seconds(offset(naive - TimeDelta::seconds(offset(now))))
-}
-
-/// The offset of America/Los_Angeles from UTC at `t`, in seconds.
-fn pacific_offset_secs(t: DateTime<Utc>) -> Option<i64> {
-    let tz = NSTimeZone::timeZoneWithName(&NSString::from_str("America/Los_Angeles"))?;
-    let date = NSDate::dateWithTimeIntervalSince1970(t.timestamp() as f64);
-    Some(tz.secondsFromGMTForDate(&date) as i64)
+    naive - TimeDelta::seconds(offset(naive - TimeDelta::seconds(now_offset)))
 }
 
 #[cfg(test)]
