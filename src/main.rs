@@ -53,12 +53,13 @@ mod web;
 
 use std::collections::{HashMap, HashSet};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeDelta, Utc};
-use crossbeam_channel::{Receiver, Sender, bounded, select, tick};
+use crossbeam_channel::{Receiver, Select, Sender, after, bounded, select, tick};
 
 use tray::MenuItem;
 use usage::Kind;
@@ -171,8 +172,7 @@ fn main() {
 }
 
 fn on_ready() {
-    set_quota_title("…");
-    set_quota_tooltip("Gemini usage — checking…");
+    set_quota_header("…", "Gemini usage — checking…");
 
     // The Gemini app rows, filled by the browser extension's reports.
     let mut web = Vec::with_capacity(2);
@@ -225,12 +225,14 @@ fn on_ready() {
         "Open the Google Workspace Status Dashboard",
     );
 
+    let mut clicks = ClickRouter::default();
+
     // A fixed pool of incident rows, shown, hidden and relabelled on each poll.
     let mut status_items = Vec::with_capacity(MAX_STATUS_ITEMS);
     for idx in 0..MAX_STATUS_ITEMS {
         let mi = tray::add_item("", "");
         mi.hide();
-        on_click(&mi, move || open_url(&incident_url(idx)));
+        clicks.on(&mi, move || open_url(&incident_url(idx)));
         status_items.push(mi);
     }
     let affected = tray::add_item("", "");
@@ -260,17 +262,15 @@ fn on_ready() {
     let about = tray::add_item(&about_title(), &about_tooltip());
     let quit = tray::add_item("Quit", "Quit Gemini Usage");
 
-    on_click(&key, || open_url(AI_STUDIO_USAGE_URL));
-    on_click(&open_page, || open_url(USAGE_PAGE_URL));
-    on_click(&status, || open_url(STATUS_PAGE_URL));
-    on_click(&refresh, trigger_refresh);
-    on_click(&tier_resets[0], run_agy_refresh);
-    on_click(&login, toggle_launch_at_login);
-    on_click(&about, || open_url(&release_notes_url()));
-    thread::spawn(move || {
-        let _ = quit.clicked().recv();
-        tray::quit();
-    });
+    clicks.on(&key, || open_url(AI_STUDIO_USAGE_URL));
+    clicks.on(&open_page, || open_url(USAGE_PAGE_URL));
+    clicks.on(&status, || open_url(STATUS_PAGE_URL));
+    clicks.on(&refresh, trigger_refresh);
+    clicks.on_async(&tier_resets[0], run_agy_refresh);
+    clicks.on_async(&login, toggle_launch_at_login);
+    clicks.on(&about, || open_url(&release_notes_url()));
+    clicks.on(&quit, tray::quit);
+    clicks.spawn();
 
     // Opening the menu means the user has seen the outage: stop the blinking.
     tray::on_menu_will_open(|| {
@@ -302,14 +302,62 @@ fn on_ready() {
     thread::spawn(offer_launch_at_login);
 }
 
-/// Runs `f` on its own thread for each click on `item`, one click at a time.
-fn on_click(item: &MenuItem, f: impl Fn() + Send + 'static) {
-    let clicks = item.clicked().clone();
-    thread::spawn(move || {
-        for () in clicks.iter() {
-            f();
-        }
-    });
+/// Dispatches clicks for every menu row on a single OS thread instead of
+/// keeping one idle thread per row. Slow handlers (`on_async`) run on a
+/// short-lived worker thread with a re-entrancy guard so they neither block
+/// other clicks (like Quit) nor overlap with themselves.
+type ClickHandler = Box<dyn Fn() + Send>;
+
+#[derive(Default)]
+struct ClickRouter {
+    handlers: Vec<(Receiver<()>, ClickHandler)>,
+}
+
+impl ClickRouter {
+    fn on(&mut self, item: &MenuItem, f: impl Fn() + Send + 'static) {
+        self.handlers.push((item.clicked().clone(), Box::new(f)));
+    }
+
+    fn on_async(&mut self, item: &MenuItem, f: fn()) {
+        let busy = std::sync::Arc::new(AtomicBool::new(false));
+        self.on(item, move || {
+            if busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                return;
+            }
+            let busy = std::sync::Arc::clone(&busy);
+            thread::spawn(move || {
+                struct Reset(std::sync::Arc<AtomicBool>);
+                impl Drop for Reset {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::Release);
+                    }
+                }
+                let _reset = Reset(busy);
+                f();
+            });
+        });
+    }
+
+    fn spawn(self) {
+        thread::spawn(move || {
+            let mut sel = Select::new();
+            for (rx, _) in &self.handlers {
+                sel.recv(rx);
+            }
+            loop {
+                let oper = sel.select();
+                let idx = oper.index();
+                if oper.recv(&self.handlers[idx].0).is_ok() {
+                    (self.handlers[idx].1)();
+                } else {
+                    break;
+                }
+            }
+        });
+    }
 }
 
 /// Names the app and the build in one line, so the version is visible without
@@ -448,6 +496,10 @@ fn warn_if_needs_approval() {
     }
 }
 
+/// Tolerance for timer jitter when checking whether a normal interval has
+/// elapsed, so a 60s usage poll aligned to a 60s ticker never skips a beat.
+const TICK_SLACK: Duration = Duration::from_secs(1);
+
 /// The state of the poll thread. Nothing else reads or writes it.
 #[derive(Default)]
 struct Poller {
@@ -455,6 +507,7 @@ struct Poller {
     alerted: HashMap<String, bool>,
     have_status: bool,
     last_incidents: HashSet<String>,
+    status_cache: status::Cache,
 
     /// The last good reading of the API key. It takes the place of the title
     /// when there are no quota meters.
@@ -466,6 +519,16 @@ struct Poller {
     usage_backoff: Duration,
     /// When the API key row may be read again.
     next_key: Option<Instant>,
+}
+
+enum PollEvent {
+    Status(Result<status::Summary, String>),
+    ApiKey(Result<usage::KeyUsage, usage::Error>),
+    Usage(Result<usage::Usage, usage::Error>),
+}
+
+fn is_due(next: Option<Instant>, now: Instant, slack: Duration) -> bool {
+    next.is_none_or(|t| now + slack >= t)
 }
 
 impl Poller {
@@ -489,31 +552,84 @@ impl Poller {
     }
 
     fn check(&mut self) {
-        let deadline = Instant::now() + Duration::from_secs(25);
-        let m = menu();
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(25);
 
         // The extension reports on its own clock. Re-render on every poll, so
         // the reset times count down and a stale reading gives the title back.
         render_web();
 
-        // The status dashboard needs no credentials and has no rate limit, so
-        // check it first and on every poll: the dot must keep working while the
-        // quota endpoint is not available for any reason.
-        self.check_status(deadline);
+        let due_key = is_due(self.next_key, started, TICK_SLACK);
+        // Never fire early while honouring a rate-limit backoff.
+        let usage_slack = if self.usage_backoff.is_zero() {
+            TICK_SLACK
+        } else {
+            Duration::ZERO
+        };
+        let due_usage = is_due(self.next_usage, started, usage_slack);
 
-        // The key row has its own pacing, so a long quota backoff does not
-        // freeze it.
-        if self.next_key.is_none_or(|t| Instant::now() >= t) {
-            self.check_api_key(deadline);
-            self.next_key = Some(Instant::now() + CONFIG.usage_interval);
-        }
+        // Fetch the independent sources in parallel so a slow status dashboard
+        // or API-key check cannot starve or delay the Antigravity quota fetch,
+        // and apply each result as soon as it arrives.
+        let mut want_key_title = false;
+        let mut status_cache = std::mem::take(&mut self.status_cache);
+        let (tx, rx) = bounded(3);
 
-        // Respect the pacing instead of calling the endpoint on every poll.
-        if self.next_usage.is_some_and(|n| Instant::now() < n) {
-            return;
-        }
+        thread::scope(|s| {
+            let tx_status = tx.clone();
+            let cache = &mut status_cache;
+            s.spawn(move || {
+                let res = cache.fetch(&CONFIG.status_url, deadline);
+                let _ = tx_status.send(PollEvent::Status(res));
+            });
 
-        let result = usage::fetch(deadline);
+            if due_key {
+                let tx_key = tx.clone();
+                s.spawn(move || {
+                    let res = usage::fetch_api_key(deadline);
+                    let _ = tx_key.send(PollEvent::ApiKey(res));
+                });
+            }
+
+            if due_usage {
+                let tx_usage = tx.clone();
+                s.spawn(move || {
+                    let res = usage::fetch(deadline);
+                    let _ = tx_usage.send(PollEvent::Usage(res));
+                });
+            }
+            drop(tx);
+
+            for event in rx {
+                match event {
+                    PollEvent::Status(res) => self.apply_status(res),
+                    PollEvent::ApiKey(res) => {
+                        self.apply_api_key(res);
+                        self.next_key = Some(started + CONFIG.usage_interval);
+                        if want_key_title {
+                            self.key_title_or_warn();
+                        }
+                    }
+                    PollEvent::Usage(res) => {
+                        if self.apply_usage(res, started) {
+                            want_key_title = true;
+                            self.key_title();
+                        }
+                    }
+                }
+            }
+        });
+        self.status_cache = status_cache;
+    }
+
+    /// Applies the quota result and returns true when the title should fall
+    /// back to the API key request count if available.
+    fn apply_usage(
+        &mut self,
+        result: Result<usage::Usage, usage::Error>,
+        started: Instant,
+    ) -> bool {
+        let m = menu();
         let now = Instant::now();
         let wall = Local::now();
         let stamp = wall.format("%H:%M:%S").to_string();
@@ -521,13 +637,15 @@ impl Poller {
         let err = match result {
             Ok(u) => {
                 self.usage_backoff = Duration::ZERO;
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                self.next_usage = Some(started + CONFIG.usage_interval);
 
-                update_ui(&u);
+                tray::batch(|| {
+                    update_ui(&u);
+                    m.last_check.set_title(&format!("Last checked {stamp}"));
+                    m.last_check.set_tooltip("");
+                });
                 self.notify_thresholds(&u);
-                m.last_check.set_title(&format!("Last checked {stamp}"));
-                m.last_check.set_tooltip("");
-                return;
+                return false;
             }
             Err(err) => err,
         };
@@ -538,14 +656,17 @@ impl Poller {
                 let wait = self.back_off_usage(*retry_after);
                 self.next_usage = Some(now + wait);
                 let retry_at = wall + wait;
-                m.last_check.set_title(&format!(
-                    "Rate limited; retrying {}",
-                    retry_at.format("%H:%M:%S")
-                ));
-                m.last_check.set_tooltip(&format!(
-                    "The quota endpoint refused the request. Backing off {}.",
-                    duration::go_string(duration::round_to_second(wait))
-                ));
+                tray::batch(|| {
+                    m.last_check.set_title(&format!(
+                        "Rate limited; retrying {}",
+                        retry_at.format("%H:%M:%S")
+                    ));
+                    m.last_check.set_tooltip(&format!(
+                        "The quota endpoint refused the request. Backing off {}.",
+                        duration::go_string(duration::round_to_second(wait))
+                    ));
+                });
+                false
             }
             Kind::NoCredentials => {
                 show_problem(
@@ -555,26 +676,29 @@ impl Poller {
                     &format!("Not signed in {stamp}"),
                     Some(&err),
                 );
-                self.key_title();
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                self.next_usage = Some(started + CONFIG.usage_interval);
+                true
             }
             Kind::TokenExpired => {
                 // Keep the last known numbers. Only flag that the token needs a
                 // refresh.
-                show_problem(
-                    "⚠ OAuth token expired",
-                    AGY_REFRESH_TITLE,
-                    "Gemini usage - token expired; refresh by running agy",
-                    &format!("Token expired {stamp}"),
-                    None,
-                );
-                // The row runs agy when clicked. Signing in (NoCredentials)
-                // needs a browser, so that row stays text only.
-                m.tier_resets[0].set_tooltip(
-                    "Run `agy models`, which refreshes agy's token, then refresh the quota",
-                );
-                m.tier_resets[0].enable();
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                tray::batch(|| {
+                    show_problem(
+                        "⚠ OAuth token expired",
+                        AGY_REFRESH_TITLE,
+                        "Gemini usage - token expired; refresh by running agy",
+                        &format!("Token expired {stamp}"),
+                        None,
+                    );
+                    // The row runs agy when clicked. Signing in (NoCredentials)
+                    // needs a browser, so that row stays text only.
+                    m.tier_resets[0].set_tooltip(
+                        "Run `agy models`, which refreshes agy's token, then refresh the quota",
+                    );
+                    m.tier_resets[0].enable();
+                });
+                self.next_usage = Some(started + CONFIG.usage_interval);
+                false
             }
             Kind::NotEligible(detail) => {
                 let text = match detail {
@@ -583,33 +707,38 @@ impl Poller {
                     }
                     _ => "This account has no Antigravity quota",
                 };
-                show_problem(
-                    "⚠ No Antigravity quota",
-                    text,
-                    "Gemini usage - no Antigravity quota for this account",
-                    &format!("Not eligible {stamp}"),
-                    Some(&err),
-                );
-                if let Some(ne) = detail
-                    && !ne.message.is_empty()
-                {
-                    m.tier_resets[0].set_tooltip(&ne.message);
-                }
-                self.key_title();
+                tray::batch(|| {
+                    show_problem(
+                        "⚠ No Antigravity quota",
+                        text,
+                        "Gemini usage - no Antigravity quota for this account",
+                        &format!("Not eligible {stamp}"),
+                        Some(&err),
+                    );
+                    if let Some(ne) = detail
+                        && !ne.message.is_empty()
+                    {
+                        m.tier_resets[0].set_tooltip(&ne.message);
+                    }
+                });
                 // Nothing about this resolves by itself, so back right off
                 // instead of asking the same doomed question every minute.
                 self.next_usage = Some(now + MAX_USAGE_BACKOFF);
+                true
             }
             _ => {
                 // Say what went wrong: a bare "failed" looks the same as the
                 // rate limiting above, which made this hard to diagnose.
-                set_quota_tooltip("Gemini usage — update failed");
-                m.last_check.set_title(&format!(
-                    "Last check failed {stamp} — {}",
-                    truncate(&reason(&err.to_string()), 48)
-                ));
-                m.last_check.set_tooltip(&err.to_string());
-                self.next_usage = Some(now + CONFIG.usage_interval);
+                tray::batch(|| {
+                    set_quota_tooltip("Gemini usage — update failed");
+                    m.last_check.set_title(&format!(
+                        "Last check failed {stamp} — {}",
+                        truncate(&reason(&err.to_string()), 48)
+                    ));
+                    m.last_check.set_tooltip(&err.to_string());
+                });
+                self.next_usage = Some(started + CONFIG.usage_interval);
+                false
             }
         }
     }
@@ -617,48 +746,50 @@ impl Poller {
     /// Reads the request count of the Gemini API key into the key row. No key
     /// is normal and hides the row. Other problems show in the row itself, so
     /// they never hide the quota meters.
-    fn check_api_key(&mut self, deadline: Instant) {
+    fn apply_api_key(&mut self, result: Result<usage::KeyUsage, usage::Error>) {
         let key = &menu().key;
-        match usage::fetch_api_key(deadline) {
-            Ok(k) => {
-                key.set_title(&format!("API key: {} today", plural(k.requests, "request")));
-                key.set_tooltip(&format!(
-                    "Gemini API generateContent requests in project {} since {} (midnight Pacific). Click for AI Studio usage.",
-                    k.project,
-                    k.since.with_timezone(&Local).format("%H:%M")
-                ));
-                self.last_key = Some(k);
-            }
-            Err(err) => match err.kind {
-                Kind::NoApiKey => {
-                    self.last_key = None;
-                    key.hide();
-                    return;
-                }
-                Kind::KeyInvalid => {
-                    self.last_key = None;
-                    key.set_title("⚠ API key not valid - replace GEMINI_API_KEY");
-                    key.set_tooltip(
-                        "Google rejected the key. Get a new one at aistudio.google.com/apikey.",
-                    );
-                }
-                Kind::NoAdc => {
-                    key.set_title("⚠ API key: run gcloud auth application-default login");
+        tray::batch(|| {
+            match result {
+                Ok(k) => {
+                    key.set_title(&format!("API key: {} today", plural(k.requests, "request")));
                     key.set_tooltip(&format!(
-                        "The request count comes from Cloud Monitoring, which needs a gcloud login. {err}"
+                        "Gemini API generateContent requests in project {} since {} (midnight Pacific). Click for AI Studio usage.",
+                        k.project,
+                        k.since.with_timezone(&Local).format("%H:%M")
                     ));
+                    self.last_key = Some(k);
                 }
-                Kind::RateLimited { .. } => return, // keep the last reading on screen
-                _ => {
-                    key.set_title(&format!(
-                        "API key: count failed - {}",
-                        truncate(&reason(&err.to_string()), 40)
-                    ));
-                    key.set_tooltip(&err.to_string());
-                }
-            },
-        }
-        key.show();
+                Err(err) => match err.kind {
+                    Kind::NoApiKey => {
+                        self.last_key = None;
+                        key.hide();
+                        return;
+                    }
+                    Kind::KeyInvalid => {
+                        self.last_key = None;
+                        key.set_title("⚠ API key not valid - replace GEMINI_API_KEY");
+                        key.set_tooltip(
+                            "Google rejected the key. Get a new one at aistudio.google.com/apikey.",
+                        );
+                    }
+                    Kind::NoAdc => {
+                        key.set_title("⚠ API key: run gcloud auth application-default login");
+                        key.set_tooltip(&format!(
+                            "The request count comes from Cloud Monitoring, which needs a gcloud login. {err}"
+                        ));
+                    }
+                    Kind::RateLimited { .. } => return, // keep the last reading on screen
+                    _ => {
+                        key.set_title(&format!(
+                            "API key: count failed - {}",
+                            truncate(&reason(&err.to_string()), 40)
+                        ));
+                        key.set_tooltip(&err.to_string());
+                    }
+                },
+            }
+            key.show();
+        });
     }
 
     /// Puts the request count of the API key in the title when there are no
@@ -667,6 +798,13 @@ impl Poller {
     fn key_title(&self) {
         if let Some(k) = &self.last_key {
             set_quota_title(&format!("{} req", k.requests));
+        }
+    }
+
+    fn key_title_or_warn(&self) {
+        match &self.last_key {
+            Some(k) => set_quota_title(&format!("{} req", k.requests)),
+            None => set_quota_title("⚠"),
         }
     }
 
@@ -711,11 +849,11 @@ impl Poller {
         self.first_run_done = true;
     }
 
-    /// Polls the Workspace dashboard and refreshes the dot and the incident
-    /// rows. A failed poll keeps what was last known: a flaky network must not
+    /// Refreshes the dot and the incident rows from a status poll result. A
+    /// failed poll keeps what was last known: a flaky network must not
     /// silently claim that everything is fine.
-    fn check_status(&mut self, deadline: Instant) {
-        let s = match status::fetch(&CONFIG.status_url, deadline) {
+    fn apply_status(&mut self, result: Result<status::Summary, String>) {
+        let s = match result {
             Ok(s) => s,
             Err(_) => {
                 if !self.have_status {
@@ -764,25 +902,26 @@ fn show_problem(
     err: Option<&usage::Error>,
 ) {
     let m = menu();
-    set_quota_title("⚠");
-    set_quota_tooltip(tooltip);
+    tray::batch(|| {
+        set_quota_header("⚠", tooltip);
 
-    m.tiers[0].set_title(headline);
-    m.tiers[0].show();
-    m.tier_resets[0].set_title(&format!("    {detail}"));
-    m.tier_resets[0].set_tooltip("");
-    m.tier_resets[0].disable(); // the token-expired case enables it again
-    m.tier_resets[0].show();
-    for i in 1..MAX_TIER_ROWS {
-        m.tiers[i].hide();
-        m.tier_resets[i].hide();
-    }
+        m.tiers[0].set_title(headline);
+        m.tiers[0].show();
+        m.tier_resets[0].set_title(&format!("    {detail}"));
+        m.tier_resets[0].set_tooltip("");
+        m.tier_resets[0].disable(); // the token-expired case enables it again
+        m.tier_resets[0].show();
+        for i in 1..MAX_TIER_ROWS {
+            m.tiers[i].hide();
+            m.tier_resets[i].hide();
+        }
 
-    m.last_check.set_title(last_check);
-    match err {
-        Some(err) => m.last_check.set_tooltip(&err.to_string()),
-        None => m.last_check.set_tooltip(""),
-    }
+        m.last_check.set_title(last_check);
+        match err {
+            Some(err) => m.last_check.set_tooltip(&err.to_string()),
+            None => m.last_check.set_tooltip(""),
+        }
+    });
 }
 
 /// Reduces an error to something that fits in a menu row: the first line,
@@ -795,33 +934,46 @@ fn reason(s: &str) -> String {
 
 fn update_ui(u: &usage::Usage) {
     let m = menu();
-    set_quota_title(&title(u));
-    set_quota_tooltip(&format!("Antigravity quota - {}", tooltip_summary(u)));
+    tray::batch(|| {
+        set_quota_header(
+            &title(u),
+            &format!("Antigravity quota - {}", tooltip_summary(u)),
+        );
 
-    // The first reset row may have been the clickable agy row.
-    m.tier_resets[0].set_tooltip("");
-    m.tier_resets[0].disable();
-    for i in 0..MAX_TIER_ROWS {
-        let Some(meter) = u.tiers.get(i) else {
-            m.tiers[i].hide();
-            m.tier_resets[i].hide();
-            continue;
-        };
-        m.tiers[i].set_title(&format!("{}: {}%", meter.name, meter.percent));
-        m.tiers[i].set_tooltip(&format!(
-            "{}% of the {} limit used (bucket {})",
-            meter.percent, meter.name, meter.bucket
-        ));
-        m.tiers[i].show();
-        set_reset(&m.tier_resets[i], meter);
-    }
+        // The first reset row may have been the clickable agy row.
+        m.tier_resets[0].set_tooltip("");
+        m.tier_resets[0].disable();
+        for i in 0..MAX_TIER_ROWS {
+            let Some(meter) = u.tiers.get(i) else {
+                m.tiers[i].hide();
+                m.tier_resets[i].hide();
+                continue;
+            };
+            m.tiers[i].set_title(&format!("{}: {}%", meter.name, meter.percent));
+            m.tiers[i].set_tooltip(&format!(
+                "{}% of the {} limit used (bucket {})",
+                meter.percent, meter.name, meter.bucket
+            ));
+            m.tiers[i].show();
+            set_reset(&m.tier_resets[i], meter);
+        }
+    });
 }
 
 /// What the Antigravity side last asked for in the title and the tooltip. The
 /// Gemini app windows from the browser extension take their place once the
-/// extension has reported. So every writer goes through set_quota_title and
-/// set_quota_tooltip, and render_title decides.
+/// extension has reported. So every writer goes through set_quota_header,
+/// set_quota_title or set_quota_tooltip, and render_title decides.
 static QUOTA_TITLE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+fn set_quota_header(title: &str, tooltip: &str) {
+    {
+        let mut q = QUOTA_TITLE.lock().unwrap();
+        q.0 = title.to_string();
+        q.1 = tooltip.to_string();
+    }
+    render_title();
+}
 
 fn set_quota_title(title: &str) {
     QUOTA_TITLE.lock().unwrap().0 = title.to_string();
@@ -841,7 +993,7 @@ fn set_quota_tooltip(tooltip: &str) {
 fn render_title() {
     let q = QUOTA_TITLE.lock().unwrap();
     let now = Utc::now();
-    match web::state().reading {
+    tray::batch(|| match web::state().reading {
         Some(r) => {
             let mut tip = format!(
                 "Gemini app - {}% current, {}% weekly",
@@ -861,7 +1013,7 @@ fn render_title() {
             tray::set_title(&q.0);
             tray::set_tooltip(&q.1);
         }
-    }
+    });
 }
 
 /// The title for the Gemini app windows: "<current>% · <weekly>%", the same
@@ -880,69 +1032,73 @@ fn render_web() {
     let m = menu();
     let st = web::state();
     let now = Utc::now();
-    let Some(r) = &st.reading else {
-        for mi in m.web_resets.iter().chain(&m.web[1..]) {
-            mi.hide();
-        }
-        match &st.error {
-            None => {
-                m.web[0].hide();
-                m.antigravity_header.hide();
+    tray::batch(|| {
+        let Some(r) = &st.reading else {
+            for mi in m.web_resets.iter().chain(&m.web[1..]) {
+                mi.hide();
             }
-            Some(e) => {
-                m.web[0].set_title(&format!("⚠ Gemini app: {}", truncate(e, 48)));
-                m.web[0].set_tooltip(&format!(
-                    "The browser extension could not read gemini.google.com/usage: {e}"
-                ));
-                m.web[0].show();
-                m.antigravity_header.show();
+            match &st.error {
+                None => {
+                    m.web[0].hide();
+                    m.antigravity_header.hide();
+                }
+                Some(e) => {
+                    m.web[0].set_title(&format!("⚠ Gemini app: {}", truncate(e, 48)));
+                    m.web[0].set_tooltip(&format!(
+                        "The browser extension could not read gemini.google.com/usage: {e}"
+                    ));
+                    m.web[0].show();
+                    m.antigravity_header.show();
+                }
             }
-        }
-        render_title();
-        return;
-    };
+            render_title();
+            return;
+        };
 
-    let mut tip = format!(
-        "From gemini.google.com/usage through the browser extension, read {}",
-        r.read_at.with_timezone(&Local).format("%H:%M:%S")
-    );
-    if !r.plan.is_empty() {
-        tip += &format!(" ({} plan)", r.plan);
-    }
-    if let Some(e) = &st.error {
-        tip += &format!(". The last read failed: {e}");
-    }
-    let windows = [("5h", &r.five_hour), ("weekly", &r.weekly)];
-    for (i, (label, w)) in windows.into_iter().enumerate() {
-        m.web[i].set_title(&format!("Gemini app {label}: {}%", w.percent_at(now)));
-        m.web[i].set_tooltip(&tip);
-        m.web[i].show();
-        match w.resets_at {
-            Some(t) if t <= now => {
-                m.web_resets[i].set_title(&format!(
-                    "    reset at {}",
-                    t.with_timezone(&Local).format("%H:%M")
-                ));
-                m.web_resets[i].show();
-            }
-            Some(t) => {
-                m.web_resets[i].set_title(&format!("    resets {}", humanize_reset(t, now)));
-                m.web_resets[i].show();
-            }
-            None => m.web_resets[i].hide(),
+        let mut tip = format!(
+            "From gemini.google.com/usage through the browser extension, read {}",
+            r.read_at.with_timezone(&Local).format("%H:%M:%S")
+        );
+        if !r.plan.is_empty() {
+            tip += &format!(" ({} plan)", r.plan);
         }
-    }
-    if r.is_stale(now) {
-        // The browser is closed, or the extension stopped: say so where the
-        // numbers are, as the title keeps the last numbers.
-        m.web_resets[0].set_title(&format!(
-            "    not updated since {} - is the browser running?",
-            r.read_at.with_timezone(&Local).format("%H:%M")
-        ));
-        m.web_resets[0].show();
-    }
-    m.antigravity_header.show();
-    render_title();
+        if let Some(e) = &st.error {
+            tip += &format!(". The last read failed: {e}");
+        }
+        let stale = r.is_stale(now);
+        let windows = [("5h", &r.five_hour), ("weekly", &r.weekly)];
+        for (i, (label, w)) in windows.into_iter().enumerate() {
+            m.web[i].set_title(&format!("Gemini app {label}: {}%", w.percent_at(now)));
+            m.web[i].set_tooltip(&tip);
+            m.web[i].show();
+            if i == 0 && stale {
+                // The browser is closed, or the extension stopped: say so where
+                // the numbers are, as the title keeps the last numbers.
+                m.web_resets[0].set_title(&format!(
+                    "    not updated since {} - is the browser running?",
+                    r.read_at.with_timezone(&Local).format("%H:%M")
+                ));
+                m.web_resets[0].show();
+                continue;
+            }
+            match w.resets_at {
+                Some(t) if t <= now => {
+                    m.web_resets[i].set_title(&format!(
+                        "    reset at {}",
+                        t.with_timezone(&Local).format("%H:%M")
+                    ));
+                    m.web_resets[i].show();
+                }
+                Some(t) => {
+                    m.web_resets[i].set_title(&format!("    resets {}", humanize_reset(t, now)));
+                    m.web_resets[i].show();
+                }
+                None => m.web_resets[i].hide(),
+            }
+        }
+        m.antigravity_header.show();
+        render_title();
+    });
 }
 
 fn on_web_report(r: &web::Report) {
@@ -963,25 +1119,31 @@ fn notify_web(r: &web::Reading) {
     if alert <= 0 {
         return;
     }
-    let mut alerted = WEB_ALERTED.lock().unwrap();
     let windows = [
         ("Gemini app 5h", r.five_hour.percent),
         ("Gemini app weekly", r.weekly.percent),
     ];
-    let mut high = [false; 2];
-    for (i, (name, percent)) in windows.into_iter().enumerate() {
-        high[i] = percent >= alert;
-        if let Some(was) = *alerted
-            && high[i]
-            && !was[i]
-        {
-            let _ = notify::banner(
-                &format!("{name} quota high"),
-                &format!("{name} at {percent}%"),
-            );
+    let mut to_notify = Vec::new();
+    {
+        let mut alerted = WEB_ALERTED.lock().unwrap();
+        let mut high = [false; 2];
+        for (i, (name, percent)) in windows.into_iter().enumerate() {
+            high[i] = percent >= alert;
+            if let Some(was) = *alerted
+                && high[i]
+                && !was[i]
+            {
+                to_notify.push((name, percent));
+            }
         }
+        *alerted = Some(high);
     }
-    *alerted = Some(high);
+    for (name, percent) in to_notify {
+        let _ = notify::banner(
+            &format!("{name} quota high"),
+            &format!("{name} at {percent}%"),
+        );
+    }
 }
 
 /// The menu-bar text: the percentages of the headline tiers, in the
@@ -1057,70 +1219,77 @@ fn humanize_reset(t: DateTime<Utc>, now: DateTime<Utc>) -> String {
 
 fn update_status_ui(s: &status::Summary) {
     let m = menu();
-    let mut urls = INCIDENT_URLS.lock().unwrap();
-    for u in urls.iter_mut() {
-        u.clear();
-    }
-
-    if s.all_operational() {
-        m.status.set_title("✓  All Gemini services operational");
-        m.status
-            .set_tooltip("The Workspace Status Dashboard reports no running Gemini incidents");
-        for mi in &m.status_items {
-            mi.hide();
+    {
+        let mut urls = INCIDENT_URLS.lock().unwrap();
+        for (i, u) in urls.iter_mut().enumerate() {
+            match s.incidents.get(i) {
+                Some(inc) if !s.all_operational() => u.clone_from(&inc.url),
+                _ => u.clear(),
+            }
         }
-        m.affected.hide();
-        return;
     }
 
-    let desc = if s.description.is_empty() {
-        format!("{} service disruption", status::human(&s.indicator))
-    } else {
-        s.description.clone()
-    };
-    m.status.set_title(&format!("●  {desc}"));
-    m.status
-        .set_tooltip("Google Workspace Status Dashboard — click to open it");
+    tray::batch(|| {
+        if s.all_operational() {
+            m.status.set_title("✓  All Gemini services operational");
+            m.status
+                .set_tooltip("The Workspace Status Dashboard reports no running Gemini incidents");
+            for mi in &m.status_items {
+                mi.hide();
+            }
+            m.affected.hide();
+            return;
+        }
 
-    if s.incidents.len() > MAX_STATUS_ITEMS {
-        m.status.set_title(&format!(
-            "●  {desc}  (showing {MAX_STATUS_ITEMS} of {})",
-            s.incidents.len()
-        ));
-    }
-
-    for (i, mi) in m.status_items.iter().enumerate() {
-        let Some(inc) = s.incidents.get(i) else {
-            mi.hide();
-            continue;
-        };
-        let label = if inc.status.is_empty() {
-            inc.name.clone()
+        let desc = if s.description.is_empty() {
+            format!("{} service disruption", status::human(&s.indicator))
         } else {
-            format!("{} — {}", status::human(&inc.status), inc.name)
+            s.description.clone()
         };
-        mi.set_title(&format!("    {}", truncate(&label, STATUS_ROW_MAX_LEN)));
-        mi.set_tooltip(&incident_tooltip(inc));
-        urls[i] = inc.url.clone();
-        mi.show();
-    }
+        let headline = if s.incidents.len() > MAX_STATUS_ITEMS {
+            format!(
+                "●  {desc}  (showing {MAX_STATUS_ITEMS} of {})",
+                s.incidents.len()
+            )
+        } else {
+            format!("●  {desc}")
+        };
+        m.status.set_title(&headline);
+        m.status
+            .set_tooltip("Google Workspace Status Dashboard — click to open it");
 
-    if s.affected.is_empty() {
-        m.affected.hide();
-        return;
-    }
-    let list = s
-        .affected
-        .iter()
-        .map(|c| format!("{} ({})", c.name, status::human(&c.status)))
-        .collect::<Vec<_>>()
-        .join(", ");
-    m.affected.set_title(&format!(
-        "    Affected: {}",
-        truncate(&list, STATUS_ROW_MAX_LEN)
-    ));
-    m.affected.set_tooltip(&format!("Affected: {list}"));
-    m.affected.show();
+        for (i, mi) in m.status_items.iter().enumerate() {
+            let Some(inc) = s.incidents.get(i) else {
+                mi.hide();
+                continue;
+            };
+            let label = if inc.status.is_empty() {
+                inc.name.clone()
+            } else {
+                format!("{} — {}", status::human(&inc.status), inc.name)
+            };
+            mi.set_title(&format!("    {}", truncate(&label, STATUS_ROW_MAX_LEN)));
+            mi.set_tooltip(&incident_tooltip(inc));
+            mi.show();
+        }
+
+        if s.affected.is_empty() {
+            m.affected.hide();
+            return;
+        }
+        let list = s
+            .affected
+            .iter()
+            .map(|c| format!("{} ({})", c.name, status::human(&c.status)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        m.affected.set_title(&format!(
+            "    Affected: {}",
+            truncate(&list, STATUS_ROW_MAX_LEN)
+        ));
+        m.affected.set_tooltip(&format!("Affected: {list}"));
+        m.affected.show();
+    });
 }
 
 fn incident_tooltip(inc: &status::Incident) -> String {
@@ -1181,31 +1350,43 @@ fn icon_loop() {
         }
     };
 
-    let ticker = tick(BLINK_INTERVAL);
     loop {
-        select! {
-            recv(ICON_UPDATES.1) -> u => {
-                let Ok(u) = u else { return };
-                if !u.ongoing {
-                    if st != IconState::Ok {
+        if st == IconState::Alert {
+            let blink = after(BLINK_INTERVAL);
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
                         apply(&mut st, &mut red, IconState::Ok);
+                    } else if u.is_new {
+                        apply(&mut st, &mut red, IconState::Alert);
                     }
-                } else if u.is_new || st == IconState::Ok {
-                    // A new incident starts the blink again, even if an earlier
-                    // one has already been acknowledged.
-                    apply(&mut st, &mut red, IconState::Alert);
                 }
-            }
-            recv(ICON_ACK.1) -> _ => {
-                if st == IconState::Alert {
+                recv(ICON_ACK.1) -> _ => {
                     apply(&mut st, &mut red, IconState::Ack);
                 }
-            }
-            recv(ticker) -> _ => {
-                if st == IconState::Alert {
+                recv(blink) -> _ => {
                     let on = !red;
                     set_red(&mut red, on);
                 }
+            }
+        } else {
+            // No outage blinking: block without any timer so idle wakeups stay
+            // at zero while services are operational or already acknowledged.
+            select! {
+                recv(ICON_UPDATES.1) -> u => {
+                    let Ok(u) = u else { return };
+                    if !u.ongoing {
+                        if st != IconState::Ok {
+                            apply(&mut st, &mut red, IconState::Ok);
+                        }
+                    } else if u.is_new || st == IconState::Ok {
+                        // A new incident starts the blink again, even if an earlier
+                        // one has already been acknowledged.
+                        apply(&mut st, &mut red, IconState::Alert);
+                    }
+                }
+                recv(ICON_ACK.1) -> _ => {}
             }
         }
     }
@@ -1213,13 +1394,20 @@ fn icon_loop() {
 
 /// Cuts `s` to `n` characters, with "…" as the last one when it is cut.
 fn truncate(s: &str, n: usize) -> String {
-    if s.chars().count() <= n {
-        return s.to_string();
-    }
-    if n < 1 {
+    if n == 0 {
         return String::new();
     }
-    s.chars().take(n - 1).chain(std::iter::once('…')).collect()
+    let mut indices = s.char_indices();
+    let Some((cut, _)) = indices.nth(n - 1) else {
+        return s.to_string();
+    };
+    if indices.next().is_none() {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(cut + '…'.len_utf8());
+    out.push_str(&s[..cut]);
+    out.push('…');
+    out
 }
 
 fn incident_url(i: usize) -> String {
@@ -1375,6 +1563,25 @@ mod tests {
             p.back_off_usage(Duration::ZERO);
         }
         assert_eq!(p.back_off_usage(Duration::ZERO), MAX_USAGE_BACKOFF);
+    }
+
+    #[test]
+    fn cadence_is_due_tolerates_jitter_but_respects_backoff() {
+        let base = Instant::now();
+        let next = Some(base + Duration::from_secs(60));
+        assert!(is_due(None, base, Duration::ZERO));
+        assert!(!is_due(next, base + Duration::from_secs(50), TICK_SLACK));
+        assert!(is_due(
+            next,
+            base + Duration::from_millis(59_500),
+            TICK_SLACK
+        ));
+        assert!(!is_due(
+            next,
+            base + Duration::from_millis(59_500),
+            Duration::ZERO
+        ));
+        assert!(is_due(next, base + Duration::from_secs(60), Duration::ZERO));
     }
 
     #[test]
