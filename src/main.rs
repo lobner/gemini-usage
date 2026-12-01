@@ -172,7 +172,7 @@ fn main() {
 }
 
 fn on_ready() {
-    set_quota_header("…", "Gemini usage — checking…");
+    set_quota_header("…", "Gemini usage — checking…", (None, None));
 
     // The Gemini app rows, filled by the browser extension's reports.
     let mut web = Vec::with_capacity(2);
@@ -903,7 +903,7 @@ fn show_problem(
 ) {
     let m = menu();
     tray::batch(|| {
-        set_quota_header("⚠", tooltip);
+        set_quota_header("⚠", tooltip, (None, None));
 
         m.tiers[0].set_title(headline);
         m.tiers[0].show();
@@ -938,6 +938,7 @@ fn update_ui(u: &usage::Usage) {
         set_quota_header(
             &title(u),
             &format!("Antigravity quota - {}", tooltip_summary(u)),
+            agy_windows(u),
         );
 
         // The first reset row may have been the clickable agy row.
@@ -960,36 +961,53 @@ fn update_ui(u: &usage::Usage) {
     });
 }
 
-/// What the Antigravity side last asked for in the title and the tooltip. The
-/// Gemini app windows from the browser extension take their place once the
-/// extension has reported. So every writer goes through set_quota_header,
-/// set_quota_title or set_quota_tooltip, and render_title decides.
-static QUOTA_TITLE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+/// What the Antigravity side last asked for in the title and the tooltip, plus
+/// its highest 5-hour and weekly percentages. Every writer goes through
+/// set_quota_header, set_quota_title or set_quota_tooltip, and render_title
+/// combines them with the browser extension's Gemini app reading.
+struct QuotaTitle {
+    title: String,
+    tooltip: String,
+    windows: (Option<i64>, Option<i64>),
+}
 
-fn set_quota_header(title: &str, tooltip: &str) {
+static QUOTA_TITLE: Mutex<QuotaTitle> = Mutex::new(QuotaTitle {
+    title: String::new(),
+    tooltip: String::new(),
+    windows: (None, None),
+});
+
+fn set_quota_header(title: &str, tooltip: &str, windows: (Option<i64>, Option<i64>)) {
     {
         let mut q = QUOTA_TITLE.lock().unwrap();
-        q.0 = title.to_string();
-        q.1 = tooltip.to_string();
+        q.title = title.to_string();
+        q.tooltip = tooltip.to_string();
+        q.windows = windows;
     }
     render_title();
 }
 
 fn set_quota_title(title: &str) {
-    QUOTA_TITLE.lock().unwrap().0 = title.to_string();
+    {
+        let mut q = QUOTA_TITLE.lock().unwrap();
+        q.title = title.to_string();
+        q.windows = (None, None);
+    }
     render_title();
 }
 
 fn set_quota_tooltip(tooltip: &str) {
-    QUOTA_TITLE.lock().unwrap().1 = tooltip.to_string();
+    QUOTA_TITLE.lock().unwrap().tooltip = tooltip.to_string();
     render_title();
 }
 
-/// Puts the Gemini app windows in the title once the extension has reported,
-/// or else what the Antigravity side asked for. A stale reading keeps the
-/// title: the last numbers are still the best ones there are. It holds the
-/// lock while it writes, so two threads cannot leave the older title on
-/// screen.
+/// Updates the menu-bar title and tooltip from whichever sources have reported.
+/// When both Gemini app (browser extension) and Antigravity have reported, each
+/// slot shows the higher percentage across both sources:
+/// `<max 5h>% · <max weekly>%`. A stale Gemini app reading still participates
+/// (with any reset window treated as 0%): the last numbers are still the best
+/// ones there are. It holds the lock while it writes, so two threads cannot
+/// leave an older title on screen.
 fn render_title() {
     let q = QUOTA_TITLE.lock().unwrap();
     let now = Utc::now();
@@ -1006,28 +1024,60 @@ fn render_title() {
                     r.read_at.with_timezone(&Local).format("%H:%M")
                 );
             }
-            tray::set_title(&web_title(&r, now));
-            tray::set_tooltip(&format!("{tip} · {}", q.1));
+            tray::set_title(&combined_title(Some((&r, now)), q.windows, &q.title));
+            tray::set_tooltip(&format!("{tip} · {}", q.tooltip));
         }
         None => {
-            tray::set_title(&q.0);
-            tray::set_tooltip(&q.1);
+            tray::set_title(&combined_title(None, q.windows, &q.title));
+            tray::set_tooltip(&q.tooltip);
         }
     });
 }
 
-/// The title for the Gemini app windows: "<current>% · <weekly>%", the same
-/// shape as the Antigravity pair.
-fn web_title(r: &web::Reading, now: DateTime<Utc>) -> String {
-    format!(
-        "{}% · {}%",
-        r.five_hour.percent_at(now),
-        r.weekly.percent_at(now)
-    )
+/// Formats the menu-bar title from whichever sources have reported: the highest
+/// 5-hour percentage and highest weekly percentage across Gemini app and
+/// Antigravity, falling back to `fallback` ("…", "⚠", or API key request count)
+/// when neither has percentage windows.
+fn combined_title(
+    web: Option<(&web::Reading, DateTime<Utc>)>,
+    agy: (Option<i64>, Option<i64>),
+    fallback: &str,
+) -> String {
+    let web_five_h = web.map(|(r, now)| r.five_hour.percent_at(now));
+    let web_weekly = web.map(|(r, now)| r.weekly.percent_at(now));
+    let five_h = max_opt(web_five_h, agy.0);
+    let weekly = max_opt(web_weekly, agy.1);
+    match (five_h, weekly) {
+        (Some(h), Some(w)) => format!("{h}% · {w}%"),
+        (Some(p), None) | (None, Some(p)) => format!("{p}%"),
+        (None, None) => fallback.to_string(),
+    }
 }
 
-/// Shows the browser extension's last report in the Gemini app rows, and
-/// gives the title to its windows.
+fn max_opt(a: Option<i64>, b: Option<i64>) -> Option<i64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
+    }
+}
+
+/// Highest 5-hour and weekly percentages across all Antigravity meters.
+fn agy_windows(u: &usage::Usage) -> (Option<i64>, Option<i64>) {
+    let mut five_h: Option<i64> = None;
+    let mut weekly: Option<i64> = None;
+    for m in &u.tiers {
+        match m.window.as_str() {
+            "5h" => five_h = Some(five_h.map_or(m.percent, |p| p.max(m.percent))),
+            "weekly" => weekly = Some(weekly.map_or(m.percent, |p| p.max(m.percent))),
+            _ => {}
+        }
+    }
+    (five_h, weekly)
+}
+
+/// Shows the browser extension's last report in the Gemini app rows and
+/// refreshes the combined menu-bar title.
 fn render_web() {
     let m = menu();
     let st = web::state();
@@ -1146,17 +1196,24 @@ fn notify_web(r: &web::Reading) {
     }
 }
 
-/// The menu-bar text: the percentages of the headline tiers, in the
-/// "<a>% · <b>%" shape of claude-usage.
+/// The Antigravity menu-bar text: the highest 5-hour and highest weekly
+/// percentages across all Antigravity groups, in the "<a>% · <b>%" shape of
+/// claude-usage. Falls back to the headline tiers when window names are unknown.
 fn title(u: &usage::Usage) -> String {
-    let h = u.headline();
-    if h.is_empty() {
-        return "…".into();
+    match agy_windows(u) {
+        (Some(five_h), Some(weekly)) => format!("{five_h}% · {weekly}%"),
+        (Some(p), None) | (None, Some(p)) => format!("{p}%"),
+        (None, None) => {
+            let h = u.headline();
+            if h.is_empty() {
+                return "…".into();
+            }
+            h.iter()
+                .map(|m| format!("{}%", m.percent))
+                .collect::<Vec<_>>()
+                .join(" · ")
+        }
     }
-    h.iter()
-        .map(|m| format!("{}%", m.percent))
-        .collect::<Vec<_>>()
-        .join(" · ")
 }
 
 fn tooltip_summary(u: &usage::Usage) -> String {
@@ -1625,6 +1682,116 @@ mod tests {
         let empty = usage::Usage::default();
         assert_eq!(title(&empty), "…");
         assert_eq!(tooltip_summary(&empty), "no windows reported");
+    }
+
+    #[test]
+    fn agy_windows_and_title_take_highest_per_window() {
+        let win =
+            |name: &str, group: &str, window: &str, bucket: &str, percent: i64| usage::Meter {
+                name: name.into(),
+                group: group.into(),
+                window: window.into(),
+                bucket: bucket.into(),
+                percent,
+                ..Default::default()
+            };
+        let u = usage::Usage {
+            tiers: vec![
+                win("Gemini 5h", "Gemini", "5h", "gemini-5h", 3),
+                win("Gemini weekly", "Gemini", "weekly", "gemini-weekly", 5),
+                win("Claude and GPT 5h", "Claude and GPT", "5h", "3p-5h", 17),
+                win(
+                    "Claude and GPT weekly",
+                    "Claude and GPT",
+                    "weekly",
+                    "3p-weekly",
+                    12,
+                ),
+                win(
+                    "Gemini 4 Argon weekly",
+                    "Gemini 4 Argon",
+                    "weekly",
+                    "gemini-argon-wtu-weekly",
+                    24,
+                ),
+            ],
+        };
+        assert_eq!(agy_windows(&u), (Some(17), Some(24)));
+        assert_eq!(title(&u), "17% · 24%");
+
+        let weekly_only = usage::Usage {
+            tiers: vec![win(
+                "Gemini 4 Argon weekly",
+                "Gemini 4 Argon",
+                "weekly",
+                "gemini-argon-wtu-weekly",
+                20,
+            )],
+        };
+        assert_eq!(agy_windows(&weekly_only), (None, Some(20)));
+        assert_eq!(title(&weekly_only), "20%");
+    }
+
+    #[test]
+    fn combined_title_picks_highest_across_web_and_agy() {
+        let now = Utc::now();
+        let future = Some(now + TimeDelta::hours(2));
+        let past = Some(now - TimeDelta::minutes(5));
+        let reading = |five_h: i64, five_h_reset, weekly: i64, weekly_reset| web::Reading {
+            five_hour: web::Window {
+                percent: five_h,
+                resets_at: five_h_reset,
+            },
+            weekly: web::Window {
+                percent: weekly,
+                resets_at: weekly_reset,
+            },
+            plan: "PRO".into(),
+            read_at: now,
+        };
+
+        // 3% Gemini app and 17% agy -> 17%; weekly takes Gemini app's 11% over agy's 5%.
+        let r = reading(3, future, 11, future);
+        assert_eq!(
+            combined_title(Some((&r, now)), (Some(17), Some(5)), "17% · 5%"),
+            "17% · 11%"
+        );
+
+        // Gemini app higher on both windows.
+        let r_high = reading(42, future, 60, future);
+        assert_eq!(
+            combined_title(Some((&r_high, now)), (Some(17), Some(5)), "17% · 5%"),
+            "42% · 60%"
+        );
+
+        // agy higher on weekly only; agy has no 5h window.
+        assert_eq!(
+            combined_title(Some((&r, now)), (None, Some(25)), "25%"),
+            "3% · 25%"
+        );
+
+        // Gemini app 5h reset passed (-> 0%), agy still at 17%.
+        let r_reset = reading(30, past, 11, future);
+        assert_eq!(
+            combined_title(Some((&r_reset, now)), (Some(17), Some(5)), "17% · 5%"),
+            "17% · 11%"
+        );
+
+        // Gemini app only (e.g. agy not logged in).
+        assert_eq!(
+            combined_title(Some((&r, now)), (None, None), "⚠"),
+            "3% · 11%"
+        );
+
+        // agy only (no browser extension).
+        assert_eq!(
+            combined_title(None, (Some(17), Some(5)), "17% · 5%"),
+            "17% · 5%"
+        );
+
+        // Neither source has windows -> fallback ("…", "⚠", or API key count).
+        assert_eq!(combined_title(None, (None, None), "…"), "…");
+        assert_eq!(combined_title(None, (None, None), "6 req"), "6 req");
     }
 
     #[test]

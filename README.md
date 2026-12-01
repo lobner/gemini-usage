@@ -1,13 +1,13 @@
 # Gemini Usage — macOS menu-bar meter
 
 A tiny menu-bar app that shows your **Gemini quota** as percentages in the
-menu-bar title. With the [browser extension](#gemini-app-meters-browser-extension),
-it shows the Gemini app's meters from gemini.google.com/usage. Without it, it
-shows the **Antigravity Gemini quota** - `<5h>% · <weekly>%`, the Gemini group's
-two limits:
+menu-bar title — `<5h>% · <weekly>%`, the highest 5-hour percentage and highest
+weekly percentage across Antigravity (`agy`) and, with the
+[browser extension](#gemini-app-meters-browser-extension), the Gemini app from
+gemini.google.com/usage:
 
-- **First number** → the **5-hour** limit used.
-- **Second number** → the **weekly** limit used.
+- **First number** → the highest **5-hour** limit used.
+- **Second number** → the highest **weekly** limit used.
 
 These are the same meters that Antigravity CLI (`agy`) shows in `/usage`, and
 the app reads them from `agy` itself. The dropdown shows every model group's
@@ -45,7 +45,8 @@ The **Gemini Usage bridge** extension in [`extension/`](extension/) reads it
 inside your browser, with your browser's own Google login. Once a minute it
 sends the two windows to the app on `127.0.0.1:47614`. While reports come in:
 
-- the title shows the Gemini app pair: `<current>% · <weekly>%`;
+- the title shows the higher 5-hour percentage and higher weekly percentage
+  across the Gemini app and Antigravity: `<max 5h>% · <max weekly>%`;
 - the dropdown shows *Gemini app 5h* and *Gemini app weekly* with their reset
   times, above an *Antigravity (agy)* header and the Antigravity rows;
 - a window that crosses the alert threshold gives a banner, as the Antigravity
