@@ -128,7 +128,7 @@ async function queryId(force) {
   if (!force && query?.id && Date.now() - query.foundAt < DISCOVER_MS) {
     return query;
   }
-  const html = await fetchOriginText(`${ORIGIN}/app`);
+  const html = await fetchOriginText(`${ORIGIN}/usage`);
   const bundles = findUsageBundles(html);
   if (bundles.length === 0) {
     throw new Error("cannot find the usage page bundle on gemini.google.com");

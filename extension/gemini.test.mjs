@@ -26,6 +26,18 @@ test("finds the usage bundle in the import map", () => {
   assert.equal(findLoadingBundle(newHtml), "UsagePageSurface-yKxo93ZD.js");
   assert.deepEqual(findUsageBundles(newHtml), ["UsagePageSurface-yKxo93ZD.js"]);
 
+  // Trimmed from the live page on 2026-12-10 (moved under islands/assets/).
+  const islandsHtml =
+    '<link href="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/UsagePageSurface-MvJmsQco.js">';
+  assert.equal(findLoadingBundle(islandsHtml), "UsagePageSurface-MvJmsQco.js");
+  assert.deepEqual(findUsageBundles(islandsHtml), ["UsagePageSurface-MvJmsQco.js"]);
+
+  // Trimmed from the live page on 2026-12-10 (moved under islands/assets/).
+  const islandsHtml =
+    '<link href="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/UsagePageSurface-MvJmsQco.js">';
+  assert.equal(findLoadingBundle(islandsHtml), "UsagePageSurface-MvJmsQco.js");
+  assert.deepEqual(findUsageBundles(islandsHtml), ["UsagePageSurface-MvJmsQco.js"]);
+
   // Future rename: still discovered ahead of UsagePageError.
   const futureHtml =
     '"@messages/assets/UsagePageError-aaa.js":"x","@messages/assets/UsagePageRoot-bbb.js":"y"';
@@ -91,4 +103,30 @@ test("reports a GraphQL error or a page that is not an answer", () => {
   );
   assert.throws(() => parseUsageResponse("<!doctype html><title>Sign in</title>"), /not a GraphQL/);
   assert.throws(() => parseUsageResponse(`)]}'\n[{"data":{"viewer":null}}]`), /no usage info/);
+});
+
+test("reads the pools when wrapped in if_can_see_usage_limits", () => {
+  const text = `)]}'
+[{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[
+  {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.5,"gxu":{"windowRefreshesAt":"2026-12-10T21:53:00Z"}}
+]}}}}}}]`;
+  assert.deepEqual(parseUsageResponse(text), {
+    tier: "TIER1",
+    pools: [
+      { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.5, windowRefreshesAt: "2026-12-10T21:53:00Z" },
+    ],
+  });
+});
+
+test("reads the pools when wrapped in if_can_see_usage_limits", () => {
+  const text = `)]}'
+[{"data":{"viewer":{"if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[
+  {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0.5,"gxu":{"windowRefreshesAt":"2026-12-10T21:53:00Z"}}
+]}}}}}}]`;
+  assert.deepEqual(parseUsageResponse(text), {
+    tier: "TIER1",
+    pools: [
+      { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.5, windowRefreshesAt: "2026-12-10T21:53:00Z" },
+    ],
+  });
 });

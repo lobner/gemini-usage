@@ -45,7 +45,7 @@ export const QUERY_VARIABLES = {
  */
 export function findUsageBundles(html) {
   const seen = new Set();
-  for (const m of html.matchAll(/@messages\/assets\/(UsagePage[A-Za-z0-9_]*-[\w-]+\.js)/g)) {
+  for (const m of html.matchAll(/(?:@messages|islands)\/assets\/(UsagePage[A-Za-z0-9_]*-[\w-]+\.js)/g)) {
     seen.add(m[1]);
   }
   const rank = (name) => {
@@ -97,7 +97,7 @@ export function parseUsageResponse(text) {
     payloads = [payloads];
   }
   for (const p of payloads) {
-    const info = p?.data?.viewer?.rpcs?.getUsageInfo;
+    const info = p?.data?.viewer?.if_can_see_usage_limits?.rpcs?.getUsageInfo ?? p?.data?.viewer?.rpcs?.getUsageInfo;
     if (info && Array.isArray(info.pools)) {
       return {
         tier: typeof info.subscriptionTier === "string" ? info.subscriptionTier : "",
