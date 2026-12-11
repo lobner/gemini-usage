@@ -3,9 +3,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import {
+  findEntryScripts,
   findLoadingBundle,
+  findQueryChunks,
   findQueryId,
   findUsageBundles,
+  findUsageRoutes,
   parseUsageResponse,
   queryUrl,
 } from "./gemini.js";
@@ -33,6 +36,44 @@ test("finds the usage bundle in the import map", () => {
 
   assert.equal(findLoadingBundle("<html></html>"), "");
   assert.deepEqual(findUsageBundles("<html></html>"), []);
+
+  // Since 2026-12-11 the import map names only message buckets.
+  const bucketHtml =
+    '"@messages/buckets/islands/usage.js":"https://www.gstatic.com/bg3/boq-bard-web/islands/assets/en/i18n-usage-messages-CuN7Kc4f.js"';
+  assert.deepEqual(findUsageBundles(bucketHtml), []);
+});
+
+test("finds the entry script in the page HTML", () => {
+  // Trimmed from the live page on 2026-12-11.
+  const html =
+    '<link rel="stylesheet" href="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-ZPYtlShz.css" nonce="n">' +
+    '<link rel="modulepreload" href="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/boot-shared-Dn2YaDx3.js" nonce="n">' +
+    '"@messages/buckets/islands/usage.js":"https://www.gstatic.com/bg3/boq-bard-web/islands/assets/en/i18n-usage-messages-CuN7Kc4f.js"' +
+    '<script type="module" async src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/other-AAA.js"></script>' +
+    '<script type="module" async src="https://www.gstatic.com/bg3/boq-bard-web/islands/assets/islands-BeBHx7rV.js" nonce="n"></script>';
+  assert.deepEqual(findEntryScripts(html), ["islands-BeBHx7rV.js", "other-AAA.js"]);
+  assert.deepEqual(findEntryScripts("<html></html>"), []);
+});
+
+test("finds the usage route in the entry script", () => {
+  // Trimmed from islands-BeBHx7rV.js.
+  const js =
+    'var v=Object.assign({"./__generated__/unavailable.ts":()=>import(`./unavailable-CIRg6z7B.js`),"./__generated__/usage.ts":()=>import(`./usage-vg9Au4rM.js`),"./__generated__/yourDay.ts":()=>import(`./yourDay-CyyB57vr.js`).then(e=>e.t)})';
+  assert.deepEqual(findUsageRoutes(js), ["usage-vg9Au4rM.js"]);
+  assert.deepEqual(findUsageRoutes("import(`./chat-6y5F5TZO.js`)"), []);
+});
+
+test("finds the chunks that can hold the query in the usage route", () => {
+  // Trimmed from usage-vg9Au4rM.js.
+  const js =
+    'import{r as e}from"./rolldown-runtime-hePW80VL.js";import{Bn as t}from"./vendor-core-Bd1Z06U2.js";import{Vt as a}from"./app-core-Bd-BRhZv.js";import{i as d}from"./shared-5f436b3f-C5TdAyrn.js";import{o as f}from"./shared-d79dc02b-IEEZ5z8Z.js";b=u({root:l(()=>import(`./UsagePageSurface-BOUnSKcf.js`)),getPreloadProps:m(()=>({queries:{usage:{parameters:d}}}))})';
+  // The usage page bundle first, then the shared chunks. The runtime and the
+  // big vendor and app chunks cannot hold it.
+  assert.deepEqual(findQueryChunks(js), [
+    "UsagePageSurface-BOUnSKcf.js",
+    "shared-5f436b3f-C5TdAyrn.js",
+    "shared-d79dc02b-IEEZ5z8Z.js",
+  ]);
 });
 
 test("finds the persisted query id", () => {
@@ -49,6 +90,11 @@ test("finds the persisted query id", () => {
     "2/single-quoted=",
   );
   assert.equal(findQueryId("id:`x`,metadata:{},name:`OtherQuery`"), "");
+
+  // Trimmed from UsagePageSurface-BOUnSKcf.js on 2026-12-11.
+  const surface =
+    "params:{cacheID:`a650c4fe81b00f9e73c7a8403f543194`,id:`2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=`,metadata:{},name:`UsagePageQuery`,operationKind:`query`,text:null}";
+  assert.equal(findQueryId(surface), "2/5lDNmBrHIZkSoin7wYb4bP/STTnKMgWgTsrorauoKeg=");
 });
 
 test("builds the query URL", () => {
@@ -59,6 +105,8 @@ test("builds the query URL", () => {
   // Both variables are non-null in UsagePageQuery; Google refuses the query
   // without workspaceRequest.
   const vars = JSON.parse(u.searchParams.get("variables"));
+  // The usage route sends includeUsageLimits since 2026-12-11.
+  assert.equal(vars.includeUsageLimits, true);
   assert.equal(vars.g1Request.entrypoints.length, 3);
   assert.equal(
     vars.workspaceRequest.recommendationsForSurfaceRequests[0].recommendationSurface.rpOnramp,
@@ -80,6 +128,28 @@ test("reads the pools from the answer", () => {
       { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0.42, windowRefreshesAt: "2026-11-07T21:45:00Z" },
       { poolType: "GXU_WEEKLY", percentageUsed: 0.1, windowRefreshesAt: "2026-11-10T04:45:00Z" },
       { poolType: "OVERAGE_CREDITS", percentageUsed: null, windowRefreshesAt: null },
+    ],
+  });
+});
+
+test("reads the pools under an aliased condition", () => {
+  // The shape of UsagePageQuery since 2026-12-11: the pools are under
+  // viewer.if_can_see_usage_limits, and another getUsageInfo without pools
+  // comes first.
+  const text = `)]}'
+[{"data":{"viewer":{
+  "status":{"rejectionReason":null},
+  "if_can_see_g1_interventions":{"rpcs":{"getUsageInfo":{"useOverageAiCredits":false}}},
+  "if_can_see_usage_limits":{"rpcs":{"getUsageInfo":{"subscriptionTier":"TIER1","pools":[
+    {"poolType":"GXU_FIVE_HOURLY","percentageUsed":0,"remainingCredits":null,"gxu":{"windowRefreshesAt":"2026-12-11T10:45:00Z"}},
+    {"poolType":"GXU_WEEKLY","percentageUsed":0.03,"remainingCredits":null,"gxu":{"windowRefreshesAt":"2026-12-15T04:45:00Z"}}
+  ]}}}
+}},"extensions":{"is_final":true}}]`;
+  assert.deepEqual(parseUsageResponse(text), {
+    tier: "TIER1",
+    pools: [
+      { poolType: "GXU_FIVE_HOURLY", percentageUsed: 0, windowRefreshesAt: "2026-12-11T10:45:00Z" },
+      { poolType: "GXU_WEEKLY", percentageUsed: 0.03, windowRefreshesAt: "2026-12-15T04:45:00Z" },
     ],
   });
 });

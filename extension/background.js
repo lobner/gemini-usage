@@ -8,8 +8,11 @@
 import {
   ASSET_BASE,
   ORIGIN,
+  findEntryScripts,
+  findQueryChunks,
   findQueryId,
   findUsageBundles,
+  findUsageRoutes,
   parseUsageResponse,
   queryUrl,
 } from "./gemini.js";
@@ -122,7 +125,11 @@ async function runQuery(id) {
   return parseUsageResponse(await resp.text());
 }
 
-/** Returns {id, bundle}: the cached query id, or a newly found one. */
+/**
+ * Returns {id, bundle}: the cached query id, or a newly found one. bundle is
+ * the file that the page HTML names and that led to the id. While the HTML
+ * names the same file, the id is still good.
+ */
 async function queryId(force) {
   const { query } = await chrome.storage.local.get("query");
   if (!force && query?.id && Date.now() - query.foundAt < DISCOVER_MS) {
@@ -130,23 +137,58 @@ async function queryId(force) {
   }
   const html = await fetchOriginText(`${ORIGIN}/app`);
   const bundles = findUsageBundles(html);
-  if (bundles.length === 0) {
+  const entries = findEntryScripts(html);
+  const named = [...bundles, ...entries];
+  if (named.length === 0) {
     throw new Error("cannot find the usage page bundle on gemini.google.com");
   }
-  if (!force && query?.bundle && bundles.includes(query.bundle) && query.id) {
+  if (!force && query?.bundle && named.includes(query.bundle) && query.id) {
     const same = { ...query, foundAt: Date.now() };
     await chrome.storage.local.set({ query: same });
     return same;
   }
+  const found = (await fromImportMap(bundles)) ?? (await fromEntryScripts(entries));
+  if (!found) {
+    throw new Error(`cannot find UsagePageQuery from ${named.join(", ")}`);
+  }
+  const stored = { ...found, foundAt: Date.now() };
+  await chrome.storage.local.set({ query: stored });
+  return stored;
+}
+
+/** The layout before 2026-12-11: the import map names the usage page bundle. */
+async function fromImportMap(bundles) {
   for (const bundle of bundles) {
     const id = findQueryId(await fetchAssetText(ASSET_BASE + bundle));
     if (id) {
-      const found = { id, bundle, foundAt: Date.now() };
-      await chrome.storage.local.set({ query: found });
-      return found;
+      return { id, bundle };
     }
   }
-  throw new Error(`cannot find UsagePageQuery in ${bundles.join(", ")}`);
+  return null;
+}
+
+/**
+ * The layout since 2026-12-11: the page loads islands-<hash>.js. That loads
+ * the usage route (usage-<hash>.js), which loads the usage page bundle and the
+ * shared chunk with the query's params.
+ */
+async function fromEntryScripts(entries) {
+  for (const entry of entries) {
+    for (const route of findUsageRoutes(await fetchAssetText(ASSET_BASE + entry))) {
+      const routeJs = await fetchAssetText(ASSET_BASE + route);
+      const inRoute = findQueryId(routeJs);
+      if (inRoute) {
+        return { id: inRoute, bundle: entry };
+      }
+      for (const chunk of findQueryChunks(routeJs)) {
+        const id = findQueryId(await fetchAssetText(ASSET_BASE + chunk));
+        if (id) {
+          return { id, bundle: entry };
+        }
+      }
+    }
+  }
+  return null;
 }
 
 async function fetchOriginText(url) {
