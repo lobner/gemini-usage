@@ -73,15 +73,22 @@ The usage page runs a persisted GraphQL query, `UsagePageQuery`, at
 `gemini.google.com/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery`.
 It is a plain GET with the browser's cookies, so the extension sends it the same
 way. The query's id changes with each deploy of the web app, so the extension
-finds the current id in two steps: the import map in the page HTML names the
-usage-page bundle (`UsagePageSurface-<hash>.js`, formerly `UsagePageLoading-<hash>.js`),
-and that bundle holds the id. It keeps the
-id until the query fails, and looks again at least every 6 hours.
+finds the current id. The usage-page bundle (`UsagePageSurface-<hash>.js`)
+holds the id, and the extension finds that bundle by following the scripts that
+the page loads: the page HTML loads `islands-<hash>.js`, which loads the usage
+route `usage-<hash>.js`, which loads the usage-page bundle. Until 2026-12-11,
+the import map in the page HTML named the usage-page bundle directly
+(`UsagePageSurface-<hash>.js`, and `UsagePageLoading-<hash>.js` before that).
+The extension still tries that first. It keeps the id until the query fails,
+and looks again at least every 6 hours.
 
 The answer has one pool per window: `GXU_FIVE_HOURLY`, `GXU_WEEKLY` and
 `OVERAGE_CREDITS`, each with `percentageUsed` (a fraction) and
-`gxu.windowRefreshesAt`. The extension sends only these fields and the plan
-tier. No cookie, token or page content leaves the browser.
+`gxu.windowRefreshesAt`. The pools are in `getUsageInfo`, which the query puts
+under aliased conditions (`viewer.if_can_see_usage_limits.rpcs` since
+2026-12-11), so the extension looks for `getUsageInfo` at any depth. The
+extension sends only these fields and the plan tier. No cookie, token or page
+content leaves the browser.
 
 The app's listener takes only `POST /gemini-web-usage` with an
 `Origin: chrome-extension://…` header. A browser sets that header itself, and a
