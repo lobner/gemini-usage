@@ -4,23 +4,32 @@
 //
 // The usage page at gemini.google.com/usage runs a persisted Relay query,
 // UsagePageQuery. Its id changes with every deploy of the web app, so the
-// bridge finds the current one:
+// bridge finds the current one. The usage page bundle
+// (UsagePageSurface-<hash>.js) holds the query's params:
+// {id:`2/...`, name:`UsagePageQuery`}. The bridge finds that bundle in one of
+// two ways:
 //
-// 1. The page HTML has an import map. It names the current usage page bundle
-//    (UsagePageSurface-<hash>.js; earlier deploys named it UsagePageLoading-<hash>.js).
-// 2. That bundle holds the query's params: {id:`2/...`, name:`UsagePageQuery`}.
+// - Since 2026-12-11: the page HTML loads the entry script
+//   islands-<hash>.js. It loads the usage route, usage-<hash>.js, which loads
+//   the usage page bundle and the shared chunk with the query's params.
+// - Before: the import map in the page HTML named the usage page bundle
+//   (UsagePageSurface-<hash>.js, and UsagePageLoading-<hash>.js before that).
 //
-// The query answers with viewer.rpcs.getUsageInfo.pools: one pool per window,
-// with poolType (GXU_FIVE_HOURLY, GXU_WEEKLY, OVERAGE_CREDITS), percentageUsed
-// (a fraction, 0-1) and gxu.windowRefreshesAt (RFC 3339).
+// The query answers with getUsageInfo.pools: one pool per window, with
+// poolType (GXU_FIVE_HOURLY, GXU_WEEKLY, OVERAGE_CREDITS), percentageUsed (a
+// fraction, 0-1) and gxu.windowRefreshesAt (RFC 3339). getUsageInfo is under
+// viewer.if_can_see_usage_limits.rpcs since 2026-12-11, and was under
+// viewer.rpcs before.
 
 export const ORIGIN = "https://gemini.google.com";
 export const ASSET_BASE = "https://www.gstatic.com/bg3/boq-bard-web/islands/assets/";
 export const QUERY_PATH = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery";
 
 // The variables that the usage page sends with the query (from the "usage"
-// route's preload in usage-<hash>.js). Both are non-null in the query.
+// route's preload in usage-<hash>.js). g1Request and workspaceRequest are
+// non-null in the query.
 export const QUERY_VARIABLES = {
+  includeUsageLimits: true,
   g1Request: {
     entrypoints: [
       "GEMINI_USAGE_SETTINGS_UPGRADE_BANNER",
@@ -48,13 +57,65 @@ export function findUsageBundles(html) {
   for (const m of html.matchAll(/@messages\/assets\/(UsagePage[A-Za-z0-9_]*-[\w-]+\.js)/g)) {
     seen.add(m[1]);
   }
-  const rank = (name) => {
-    if (name.startsWith("UsagePageSurface-")) return 0;
-    if (name.startsWith("UsagePageLoading-")) return 1;
-    if (name.startsWith("UsagePageError-")) return 3;
-    return 2;
-  };
+  return [...seen].sort((a, b) => usagePageRank(a) - usagePageRank(b));
+}
+
+/** Ranks a usage page bundle name: the page itself first, the error page last. */
+function usagePageRank(name) {
+  if (name.startsWith("UsagePageSurface-")) return 0;
+  if (name.startsWith("UsagePageLoading-")) return 1;
+  if (name.startsWith("UsagePageError-")) return 3;
+  return 2;
+}
+
+const ASSET_SCRIPT = new RegExp(
+  `<script\\b[^>]*\\bsrc="${ASSET_BASE.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")}([\\w-]+\\.js)"`,
+  "g",
+);
+
+/**
+ * Returns the file names of the scripts that the page HTML loads from
+ * ASSET_BASE, islands-<hash>.js first. Message bundles (in subfolders such as
+ * en/) and preloaded modules are left out.
+ */
+export function findEntryScripts(html) {
+  const seen = new Set();
+  for (const m of html.matchAll(ASSET_SCRIPT)) {
+    seen.add(m[1]);
+  }
+  const rank = (name) => (name.startsWith("islands-") ? 0 : 1);
   return [...seen].sort((a, b) => rank(a) - rank(b));
+}
+
+/** Returns the file names of the chunks ("./name.js") that a bundle imports. */
+function findImports(js) {
+  const seen = new Set();
+  for (const m of js.matchAll(/["'`]\.\/([\w-]+\.js)["'`]/g)) {
+    seen.add(m[1]);
+  }
+  return [...seen];
+}
+
+/** Returns the usage route chunks (usage-<hash>.js) that an entry script loads. */
+export function findUsageRoutes(js) {
+  return findImports(js).filter((name) => /^usage-[\w-]+\.js$/.test(name));
+}
+
+/**
+ * Returns the chunks that a usage route chunk imports and that can hold the
+ * query's params, best first: the usage page bundle, then the shared chunks.
+ * The runtime, vendor and app-core chunks are big and do not hold it.
+ */
+export function findQueryChunks(js) {
+  const rank = (name) => {
+    if (name.startsWith("UsagePage")) {
+      return usagePageRank(name) === 3 ? 4 : usagePageRank(name);
+    }
+    return name.startsWith("shared-") ? 3 : -1;
+  };
+  return findImports(js)
+    .filter((name) => rank(name) >= 0)
+    .sort((a, b) => rank(a) - rank(b));
 }
 
 /** Returns the preferred usage-page bundle file name in the page HTML, or "". */
@@ -97,8 +158,8 @@ export function parseUsageResponse(text) {
     payloads = [payloads];
   }
   for (const p of payloads) {
-    const info = p?.data?.viewer?.rpcs?.getUsageInfo;
-    if (info && Array.isArray(info.pools)) {
+    const info = findUsageInfo(p?.data);
+    if (info) {
       return {
         tier: typeof info.subscriptionTier === "string" ? info.subscriptionTier : "",
         pools: info.pools
@@ -113,4 +174,28 @@ export function parseUsageResponse(text) {
   }
   const err = payloads.find((p) => Array.isArray(p?.errors))?.errors?.[0]?.message;
   throw new Error(err ? `Gemini said: ${err}` : "the answer has no usage info");
+}
+
+/**
+ * Returns the getUsageInfo object with a pools list in the answer's data, or
+ * null. The query puts getUsageInfo under aliased conditions, which change
+ * between deploys, so this looks at every path. It prefers a non-empty pools
+ * list.
+ */
+function findUsageInfo(data) {
+  const found = [];
+  const walk = (node, depth) => {
+    if (!node || typeof node !== "object" || depth > 10) {
+      return;
+    }
+    const info = node.getUsageInfo;
+    if (info && Array.isArray(info.pools)) {
+      found.push(info);
+    }
+    for (const value of Object.values(node)) {
+      walk(value, depth + 1);
+    }
+  };
+  walk(data, 0);
+  return found.find((info) => info.pools.length > 0) ?? found[0] ?? null;
 }
